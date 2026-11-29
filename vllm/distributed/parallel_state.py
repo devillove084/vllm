@@ -1515,9 +1515,12 @@ def init_model_parallel_group(
     use_device_communicator: bool = True,
     use_all2all: bool = False,
     plait_model_group: CommittedModelGroup | None = None,
+    plait_expert_group: bool = False,
 ) -> GroupCoordinator:
     use_plait = (
-        envs.VLLM_USE_PLAIT and group_name in ("tp", "pp") and use_device_communicator
+        envs.VLLM_USE_PLAIT
+        and use_device_communicator
+        and (group_name in ("tp", "pp") or plait_expert_group)
     )
     binding_path = (
         envs.VLLM_PLAIT_TP_GROUP_CONFIG if group_name in ("tp", "pp") else None
@@ -1567,6 +1570,7 @@ def init_model_parallel_group(
                 group.unique_name,
                 binding,
                 plait_axis=plait_axis,
+                use_all2all=use_all2all,
             )
             group.device_communicator = communicator
             if group_name == "pp":
@@ -2153,20 +2157,31 @@ def initialize_model_parallel(
 
     plait_model_group = None
     if envs.VLLM_USE_PLAIT:
+        expert_parallel = parallel_config.enable_expert_parallel
+        binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG
+        model_world_size = tensor_model_parallel_size * pipeline_model_parallel_size
         if (
-            world_size != tensor_model_parallel_size * pipeline_model_parallel_size
+            world_size != data_parallel_size * model_world_size
             or prefill_context_model_parallel_size != 1
             or decode_context_model_parallel_size not in (None, 1)
-            or data_parallel_size != 1
-            or parallel_config.enable_expert_parallel
+            or (data_parallel_size != 1 and not expert_parallel)
         ):
-            raise ValueError("Plait requires TP or PP x TP with DP, DCP and PCP of 1")
+            raise ValueError("Plait requires PCP and DCP of 1 and uses DP with MoE EP")
+        if expert_parallel and (
+            binding_path is not None
+            or parallel_config.enable_eplb
+            or parallel_config.all2all_backend
+            not in ("allgather_reducescatter", "naive")
+        ):
+            raise ValueError(
+                "Plait EP requires the all-gather/reduce-scatter backend "
+                "with static membership and no committed TP/PP descriptor"
+            )
         if (
             pipeline_model_parallel_size > 1
             and parallel_config.distributed_executor_backend != "mp"
         ):
             raise ValueError("Plait pipeline parallelism requires the mp executor")
-        binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG
         if (
             binding_path is not None
             and tensor_model_parallel_size > 1
@@ -2345,7 +2360,11 @@ def initialize_model_parallel(
             )
     else:
         _DP = init_model_parallel_group(
-            group_ranks, get_world_group().local_rank, backend, group_name="dp"
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="dp",
+            plait_expert_group=parallel_config.enable_expert_parallel,
         )
 
     global _EP
@@ -2381,6 +2400,7 @@ def initialize_model_parallel(
                 backend,
                 group_name="ep",
                 use_all2all=use_all2all,
+                plait_expert_group=parallel_config.enable_expert_parallel,
             )
 
         # Create EPLB group with the same ranks as EP if EPLB is enabled.

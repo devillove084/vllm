@@ -384,9 +384,11 @@ class DeviceCommunicatorBase:
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """Dispatch the hidden states and router logits to the appropriate device.
-        This is a no-op in the base class.
-        """
+        """Dispatch hidden states and router logits to the experts."""
+        if self.all2all_manager is not None:
+            return self.all2all_manager.dispatch_router_logits(
+                hidden_states, router_logits, is_sequence_parallel, extra_tensors
+            )
         if extra_tensors is not None:
             return hidden_states, router_logits, extra_tensors
         return hidden_states, router_logits
@@ -402,9 +404,15 @@ class DeviceCommunicatorBase:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """Dispatch the hidden states and topk weights/ids to the appropriate device.
-        This is a no-op in the base class.
-        """
+        """Dispatch hidden states and routing choices to the experts."""
+        if self.all2all_manager is not None:
+            return self.all2all_manager.dispatch(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel,
+                extra_tensors,
+            )
         if extra_tensors is not None:
             return hidden_states, topk_weights, topk_ids, extra_tensors
         return hidden_states, topk_weights, topk_ids
@@ -412,9 +420,9 @@ class DeviceCommunicatorBase:
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
-        """Combine the hidden states and router logits from the appropriate device.
-        This is a no-op in the base class.
-        """
+        """Combine the expert outputs."""
+        if self.all2all_manager is not None:
+            return self.all2all_manager.combine(hidden_states, is_sequence_parallel)
         return hidden_states
 
     def batch_isend_irecv(self, p2p_ops: list):

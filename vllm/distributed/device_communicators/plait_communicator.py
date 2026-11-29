@@ -33,8 +33,11 @@ class PlaitCommunicator(DeviceCommunicatorBase):
         committed_group: CommittedGroup | None = None,
         *,
         plait_axis: "tuple[PlaitLibrary, CommHandle] | None" = None,
+        use_all2all: bool = False,
     ):
-        super().__init__(cpu_group, device, unique_name=unique_name)
+        super().__init__(
+            cpu_group, device, unique_name=unique_name, use_all2all=use_all2all
+        )
         self.pynccl_comm = PyNcclCommunicator(
             cpu_group,
             device,
@@ -44,6 +47,10 @@ class PlaitCommunicator(DeviceCommunicatorBase):
         )
         if self.pynccl_comm.disabled:
             raise RuntimeError(f"Plait communicator {unique_name} is disabled")
+        if self.use_all2all:
+            from .all2all import AgRsAll2AllManager
+
+            self.all2all_manager = AgRsAll2AllManager(cpu_group)
         if (
             committed_group is not None
             and committed_group.compute_calibration is not None
@@ -95,6 +102,36 @@ class PlaitCommunicator(DeviceCommunicatorBase):
         dim %= input_.dim()
         return shards.movedim(0, dim).flatten(dim, dim + 1)
 
+    def all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        dim: int = 0,
+        sizes: list[int] | None = None,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        if dim != 0:
+            raise NotImplementedError("only dim 0 all-gatherv is supported")
+        if sizes is not None and (
+            len(sizes) != self.world_size or any(size < 0 for size in sizes)
+        ):
+            raise ValueError("Plait all-gatherv needs one nonnegative size per member")
+
+        def gather(tensor: torch.Tensor) -> torch.Tensor:
+            if sizes is not None and tensor.shape[0] != sizes[self.rank_in_group]:
+                raise ValueError("Plait all-gatherv input differs from its slot size")
+            uniform = sizes is None or all(size == sizes[0] for size in sizes)
+            if uniform and tensor.numel():
+                return self.all_gather(tensor, dim=0)
+            total = tensor.shape[0] * self.world_size if sizes is None else sum(sizes)
+            output = tensor.new_empty((total, *tensor.shape[1:]))
+            if output.numel():
+                assert sizes is not None
+                self.pynccl_comm.all_gatherv(output, tensor.contiguous(), sizes)
+            return output
+
+        if isinstance(input_, torch.Tensor):
+            return gather(input_)
+        return [gather(tensor) for tensor in input_]
+
     @property
     def supports_all_gather_requests(self) -> bool:
         return self.pynccl_comm.supports_all_gather_requests
@@ -128,7 +165,28 @@ class PlaitCommunicator(DeviceCommunicatorBase):
             raise ValueError("Plait reduce-scatter requires equal-sized shards")
         chunk = packed.shape[0] // self.world_size
         output = input_.new_empty((chunk, *packed.shape[1:]))
-        self.pynccl_comm.reduce_scatter(output, packed)
+        if output.numel():
+            self.pynccl_comm.reduce_scatter(output, packed)
+        return output.movedim(0, dim).contiguous()
+
+    def reduce_scatterv(
+        self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None
+    ) -> torch.Tensor:
+        if sizes is None:
+            return self.reduce_scatter(input_, dim)
+        if (
+            len(sizes) != self.world_size
+            or any(size < 0 for size in sizes)
+            or sum(sizes) != input_.shape[dim]
+        ):
+            raise ValueError("Plait reduce-scatterv sizes must match the input")
+        packed = input_.movedim(dim, 0).contiguous()
+        output = packed.new_empty((sizes[self.rank_in_group], *packed.shape[1:]))
+        if packed.numel():
+            if all(size == sizes[0] for size in sizes):
+                self.pynccl_comm.reduce_scatter(output, packed)
+            else:
+                self.pynccl_comm.reduce_scatterv(output, packed, sizes)
         return output.movedim(0, dim).contiguous()
 
     def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
@@ -168,4 +226,6 @@ class PlaitCommunicator(DeviceCommunicatorBase):
         self.pynccl_comm.recv(tensor, src)
 
     def destroy(self) -> None:
+        if self.all2all_manager is not None:
+            self.all2all_manager.destroy()
         self.pynccl_comm.destroy()

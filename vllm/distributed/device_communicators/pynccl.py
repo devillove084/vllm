@@ -526,6 +526,9 @@ class PyNcclCommunicator:
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
             dst_slice = output_tensor[split_offset : split_offset + split_size]
+            split_offset += split_size
+            if envs.VLLM_USE_PLAIT and dst_slice.numel() == 0:
+                continue
             self.nccl.ncclBroadcast(
                 buffer_type(input_tensor.data_ptr()),
                 buffer_type(dst_slice.data_ptr()),
@@ -535,7 +538,6 @@ class PyNcclCommunicator:
                 self.comm,
                 _stream_pointer(stream),
             )
-            split_offset += split_size
         self.nccl.ncclGroupEnd()
 
     def reduce_scatter(
@@ -590,6 +592,9 @@ class PyNcclCommunicator:
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
             chunk = input_tensor[split_offset : split_offset + split_size, ...]
+            split_offset += split_size
+            if envs.VLLM_USE_PLAIT and chunk.numel() == 0:
+                continue
             self.nccl.ncclReduce(
                 buffer_type(chunk.data_ptr()),
                 buffer_type(output_tensor.data_ptr()),
@@ -600,7 +605,6 @@ class PyNcclCommunicator:
                 self.comm,
                 _stream_pointer(stream),
             )
-            split_offset += split_size
         self.nccl.ncclGroupEnd()
 
     def reduce(

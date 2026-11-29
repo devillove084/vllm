@@ -7,6 +7,7 @@ Run `pytest tests/distributed/test_comm_ops.py`.
 
 from collections import deque
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -23,6 +24,8 @@ from vllm.distributed import (
 )
 from vllm.distributed.device_communicators import flashinfer_all_reduce
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+from vllm.distributed.device_communicators.plait_communicator import PlaitCommunicator
+from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.parallel_state import GroupCoordinator, TensorMetadata
 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
@@ -453,6 +456,36 @@ def test_aiter_all_gather_precedes_pynccl(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(communicator, "_can_use_aiter_ag_rs", Mock(return_value=True))
 
     assert communicator.all_gatherv(torch.empty(1)) is output
+
+
+def test_plait_variable_collectives_skip_empty_expert_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_USE_PLAIT", "1")
+    peer = PyNcclCommunicator.__new__(PyNcclCommunicator)
+    peer.disabled = False
+    peer.device = torch.device("cpu")
+    peer.nccl = Mock()
+    peer.comm = Mock()
+    peer._current_stream = Mock(return_value=SimpleNamespace(cuda_stream=0))
+    communicator = PlaitCommunicator.__new__(PlaitCommunicator)
+    communicator.world_size = 2
+    communicator.rank_in_group = 0
+    communicator.pynccl_comm = peer
+
+    gathered = communicator.all_gatherv(
+        [torch.empty((0, 3)), torch.empty((0, 2), dtype=torch.int32)], sizes=[0, 4]
+    )
+    assert [tensor.shape for tensor in gathered] == [(4, 3), (4, 2)]
+    assert [
+        (call.args[2], call.args[4]) for call in peer.nccl.ncclBroadcast.call_args_list
+    ] == [(12, 1), (8, 1)]
+
+    scattered = communicator.reduce_scatterv(torch.empty((3, 4)), 1, [0, 4])
+    assert scattered.shape == (3, 0)
+    peer.nccl.ncclReduce.assert_called_once()
+    assert peer.nccl.ncclReduce.call_args.args[2] == 12
+    assert peer.nccl.ncclReduce.call_args.args[5] == 1
 
 
 def test_isend_object_posts_size_then_object_and_releases_on_wait(
