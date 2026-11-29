@@ -1520,7 +1520,7 @@ def init_model_parallel_group(
     use_plait = (
         envs.VLLM_USE_PLAIT
         and use_device_communicator
-        and (group_name in ("tp", "pp") or plait_expert_group)
+        and (group_name in ("tp", "pp", "dcp", "pcp") or plait_expert_group)
     )
     binding_path = (
         envs.VLLM_PLAIT_TP_GROUP_CONFIG if group_name in ("tp", "pp") else None
@@ -2159,14 +2159,24 @@ def initialize_model_parallel(
     if envs.VLLM_USE_PLAIT:
         expert_parallel = parallel_config.enable_expert_parallel
         binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG
-        model_world_size = tensor_model_parallel_size * pipeline_model_parallel_size
-        if (
-            world_size != data_parallel_size * model_world_size
-            or prefill_context_model_parallel_size != 1
-            or decode_context_model_parallel_size not in (None, 1)
-            or (data_parallel_size != 1 and not expert_parallel)
+        model_world_size = (
+            tensor_model_parallel_size
+            * pipeline_model_parallel_size
+            * prefill_context_model_parallel_size
+        )
+        if world_size != data_parallel_size * model_world_size or (
+            data_parallel_size != 1 and not expert_parallel
         ):
-            raise ValueError("Plait requires PCP and DCP of 1 and uses DP with MoE EP")
+            raise ValueError(
+                "Plait requires a complete model world and MoE EP for DP > 1"
+            )
+        decode_context_parallel = decode_context_model_parallel_size not in (None, 1)
+        if binding_path is not None and (
+            prefill_context_model_parallel_size != 1 or decode_context_parallel
+        ):
+            raise ValueError("Plait context axes require an unbound peer group")
+        if decode_context_parallel and parallel_config.dcp_comm_backend == "a2a":
+            raise ValueError("Plait DCP requires the all-gather/reduce-scatter backend")
         if expert_parallel and (
             binding_path is not None
             or parallel_config.enable_eplb
