@@ -615,7 +615,7 @@ def server(
                     raise UpstreamError(
                         "response does not match the admitted aggregate group"
                     )
-                return self.write_decode(response)
+                return self.write_decode(response, endpoint.headers())
 
         def try_route(self, route: Route, body: dict, deadline: float) -> bool | None:
             try:
@@ -859,12 +859,17 @@ def server(
             else:
                 self.fail(status, message)
 
-        def write_decode(self, response: http.client.HTTPResponse) -> bool:
+        def write_decode(
+            self,
+            response: http.client.HTTPResponse,
+            version_headers: dict[str, str] | None = None,
+        ) -> bool:
+            headers = version_headers or {}
             content_type = response.getheader("Content-Type", "")
             if not content_type.startswith("text/event-stream"):
                 content = read_json(response)
                 content.pop("kv_transfer_params", None)
-                self.write_json(response.status, content)
+                self.write_json(response.status, content, headers)
                 return response.status == 200 and "error" not in content
 
             done = False
@@ -872,6 +877,8 @@ def server(
             try:
                 self.send_response(response.status)
                 self.send_header("Content-Type", "text/event-stream")
+                for key, value in headers.items():
+                    self.send_header(key, value)
                 self.end_headers()
                 while line := response.readline(MAX_JSON_BYTES):
                     self.wfile.write(line)
@@ -895,12 +902,16 @@ def server(
                 self.fail(503, "serving route configuration is unavailable")
                 return None
 
-        def write_json(self, status: int, body: dict) -> None:
+        def write_json(
+            self, status: int, body: dict, headers: dict[str, str] | None = None
+        ) -> None:
             data = json.dumps(body).encode()
             with contextlib.suppress(*HTTP_ERRORS):
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(data)
 

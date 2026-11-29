@@ -1675,9 +1675,37 @@ class HandoffTest(unittest.TestCase):
             )
             self.assertTrue(rejected.wait(2))
             publish([None, 1])
-            status, _, body = request.result(timeout=2)
-        self.assertEqual((status, json.loads(body)), (200, {"ok": True}))
+            status, headers, body = request.result(timeout=2)
+        self.assertEqual((status, headers[VERSION_HEADER]), (200, SPARE))
+        self.assertEqual(json.loads(body), {"ok": True})
         respond.assert_called_once()
+
+    def test_native_ingress_identifies_the_serving_replica_on_a_stream(self):
+        chunk = sse({"choices": [{"text": "a"}]}) + b"data: [DONE]\n\n"
+
+        def respond(_):
+            return "text/event-stream", chunk
+
+        first_port, _ = self.group("aggregated", DECODE, respond)
+        second_port, _ = self.group("aggregated", SPARE, respond)
+        directory, publish = self.native_switch_directory(first_port, second_port)
+        publish([1, 1])
+        ingress = self.start(disaggregate.server("127.0.0.1", 0, directory, 2))
+
+        versions = []
+        for _ in range(2):
+            status, headers, body = self.request(
+                ingress, COMPLETIONS, {"model": "test", "stream": True}
+            )
+            self.assertEqual((status, body), (200, chunk))
+            versions.append(headers[VERSION_HEADER])
+        self.assertCountEqual(versions, [DECODE, SPARE])
+
+        publish([None, 1])
+        status, headers, body = self.request(
+            ingress, COMPLETIONS, {"model": "test", "stream": True}
+        )
+        self.assertEqual((status, headers[VERSION_HEADER], body), (200, SPARE, chunk))
 
     def test_native_ingress_never_retries_a_post_with_unknown_outcome(self):
         respond = Mock()
