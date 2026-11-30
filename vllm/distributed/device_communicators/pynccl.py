@@ -513,6 +513,36 @@ class PyNcclCommunicator:
             _stream_pointer(stream),
         )
 
+    def all_to_all(
+        self, output_tensor: torch.Tensor, input_tensor: torch.Tensor
+    ) -> None:
+        if self.disabled:
+            raise RuntimeError("Plait AllToAll requires a live communicator")
+        if (
+            input_tensor.device != self.device
+            or output_tensor.device != self.device
+            or output_tensor.dtype != input_tensor.dtype
+            or not input_tensor.is_contiguous()
+            or not output_tensor.is_contiguous()
+            or output_tensor.shape != input_tensor.shape
+            or input_tensor.ndim == 0
+            or input_tensor.shape[0] % self.world_size != 0
+        ):
+            raise ValueError("Plait AllToAll requires matching contiguous peer buffers")
+        if input_tensor.numel() == 0:
+            return
+        exchange = getattr(self.nccl, "ncclAlltoAll", None)
+        if exchange is None:
+            raise RuntimeError("The installed Plait library lacks native AllToAll")
+        exchange(
+            buffer_type(input_tensor.data_ptr()),
+            buffer_type(output_tensor.data_ptr()),
+            input_tensor.numel() // self.world_size,
+            ncclDataTypeEnum.from_torch(input_tensor.dtype),
+            self.comm,
+            _stream_pointer(self._current_stream()),
+        )
+
     @property
     def supports_all_reduce_requests(self) -> bool:
         return not self.disabled and getattr(

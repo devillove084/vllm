@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
-import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -997,13 +996,7 @@ def dcp_a2a_lse_reduce(
         query_start_loc=query_start_loc,
     )
 
-    work = dist.all_to_all_single(
-        recv_buffer.view(-1),
-        send_buffer.view(-1),
-        group=cp_group.device_group,
-        async_op=True,
-    )
-    work.wait()
+    cp_group.all_to_all_single(recv_buffer.view(-1), send_buffer.view(-1))
 
     return _dcp_a2a_unpack_combine(
         recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e

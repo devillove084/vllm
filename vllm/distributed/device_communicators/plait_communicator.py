@@ -101,6 +101,9 @@ class PlaitCommunicator(DeviceCommunicatorBase):
     ) -> None:
         self.pynccl_comm.all_gather(output, input_.contiguous())
 
+    def all_to_all_single(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        self.pynccl_comm.all_to_all(output, input_)
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         shards = input_.new_empty((self.world_size, *input_.shape))
         self.all_gather_into_tensor(shards, input_)

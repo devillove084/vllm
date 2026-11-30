@@ -763,6 +763,13 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_reduce(input_)
 
+    def all_to_all_single(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        exchange = getattr(self.device_communicator, "all_to_all_single", None)
+        if exchange is not None:
+            exchange(output, input_)
+        else:
+            torch.distributed.all_to_all_single(output, input_, group=self.device_group)
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
         # Bypass the function if we are using only 1 GPU.
