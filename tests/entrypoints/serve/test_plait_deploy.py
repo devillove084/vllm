@@ -252,6 +252,65 @@ class TestPlaitDeployment(unittest.TestCase):
                 layout_recipes={recipe_id: {**recipe, "decode_context_parallel": 3}},
             )
 
+    def test_prefill_recipe_preserves_full_decode_context_slot_order(self):
+        recipe_id = "07" * 16
+        recipe = {
+            "width": 8,
+            "tensor_parallel": 2,
+            "pipeline_layers": [10, 18],
+            "prefill_context_parallel": 2,
+            "decode_context_parallel": 4,
+        }
+        config = replace(self.config, layout_recipes={recipe_id: recipe})
+        view = {
+            **self.view,
+            "grants": [
+                {"device": {"node": [host] * 16, "ordinal": slot}}
+                for host in (1, 2)
+                for slot in range(4)
+            ],
+            "recipe": list(bytes.fromhex(recipe_binding_id(recipe_id, 8, None))),
+        }
+        self.control.observe.return_value = view
+        placement = config.place(view)
+        engine = Engine(["vllm"], "/models/example", "CUDA_VISIBLE_DEVICES", [], {})
+        deploy = "vllm.entrypoints.serve.plait_deploy"
+        pynccl = "vllm.distributed.device_communicators.pynccl"
+        library, tp, pp, dcp, pcp = (object() for _ in range(5))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(f"{deploy}.psutil.net_if_addrs", return_value={}),
+            patch(f"{deploy}.subprocess.Popen") as spawn,
+            patch(
+                f"{pynccl}.join_committed_context_group",
+                return_value=(library, tp, pp, dcp, pcp),
+            ) as join,
+        ):
+            worker = engine.start(
+                config, placement, self.second, Path(directory), self.control
+            )
+            assert isinstance(worker, WorkerProcess)
+            self.addCleanup(worker.lock.close)
+            command = spawn.call_args.args[0]
+            assert command[command.index("--prefill-context-parallel-size") + 1] == "2"
+            assert command[command.index("--decode-context-parallel-size") + 1] == "4"
+            path = spawn.call_args.kwargs["env"]["VLLM_PLAIT_TP_GROUP_CONFIG"]
+            model = CommittedModelGroup.load(path, 5, 2, 2, 4, 2)
+            device = Mock()
+            with self.assertRaisesRegex(ValueError, "DCP slots"):
+                model.take_axis("dcp", [4, 5, 6, 7], device)
+            assert model.take_axis("tp", [4, 5], device)[1] == (library, tp)
+            assert model.take_axis("pp", [1, 5], device)[1] == (library, pp)
+            assert model.take_axis("dcp", [4, 6, 5, 7], device)[1] == (library, dcp)
+            assert model.take_axis("pcp", [5, 7], device)[1] == (library, pcp)
+            join.assert_called_once_with(device, model.binding, 5, 2, 2, 4)
+
+        with self.assertRaisesRegex(ValueError, "with PCP, DCP size"):
+            replace(
+                self.config,
+                layout_recipes={recipe_id: {**recipe, "decode_context_parallel": 3}},
+            )
+
     def test_mixed_recipe_binding_rejects_the_wrong_geometry_at_the_same_width(self):
         base_id = "05" * 16
         grants = [

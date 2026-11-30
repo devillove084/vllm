@@ -467,6 +467,7 @@ class GroupCoordinator:
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
         use_all2all: bool = False,
+        preserve_rank_order: bool = False,
     ):
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
@@ -485,7 +486,7 @@ class GroupCoordinator:
 
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and not preserve_rank_order:
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
             )
@@ -503,18 +504,21 @@ class GroupCoordinator:
 
             timeout = get_cpu_distributed_timeout_or_none()
             device_timeout = get_distributed_timeout_or_none()
+            # Full DCP follows [TP, PCP] order, which can differ from world rank.
+            options = {"sort_ranks": False} if preserve_rank_order else {}
 
             for ranks in group_ranks:
                 device_group = torch.distributed.new_group(
                     ranks,
                     backend=torch_distributed_backend,
                     timeout=device_timeout,
+                    **options,
                 )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
                 with suppress_stdout():
                     cpu_group = torch.distributed.new_group(
-                        ranks, backend="gloo", timeout=timeout
+                        ranks, backend="gloo", timeout=timeout, **options
                     )
                 if self.rank in ranks:
                     self.ranks = ranks
@@ -1523,7 +1527,7 @@ def init_model_parallel_group(
         and (group_name in ("tp", "pp", "dcp", "pcp") or plait_expert_group)
     )
     uses_binding = group_name in ("tp", "pp") or (
-        group_name == "dcp" and plait_model_group is not None
+        group_name in ("pcp", "dcp") and plait_model_group is not None
     )
     binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG if uses_binding else None
     if binding_path is not None and not use_plait:
@@ -1536,6 +1540,8 @@ def init_model_parallel_group(
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
         use_all2all=use_all2all,
+        preserve_rank_order=group_name == "dcp"
+        and any(ranks != sorted(ranks) for ranks in group_ranks),
     )
     if use_plait and (group.world_size > 1 or binding_path is not None):
         from vllm.distributed.device_communicators.plait_communicator import (
@@ -2172,8 +2178,6 @@ def initialize_model_parallel(
                 "Plait requires a complete model world and MoE EP for DP > 1"
             )
         decode_context_parallel = decode_context_model_parallel_size not in (None, 1)
-        if binding_path is not None and prefill_context_model_parallel_size != 1:
-            raise ValueError("Plait PCP requires an unbound peer group")
         if decode_context_parallel and parallel_config.dcp_comm_backend == "a2a":
             raise ValueError("Plait DCP requires the all-gather/reduce-scatter backend")
         if expert_parallel and (
@@ -2191,10 +2195,10 @@ def initialize_model_parallel(
             and parallel_config.distributed_executor_backend != "mp"
         ):
             raise ValueError("Plait pipeline parallelism requires the mp executor")
-        if (
-            binding_path is not None
-            and tensor_model_parallel_size > 1
-            and (pipeline_model_parallel_size > 1 or decode_context_parallel)
+        if binding_path is not None and (
+            prefill_context_model_parallel_size > 1
+            or decode_context_parallel
+            or (tensor_model_parallel_size > 1 and pipeline_model_parallel_size > 1)
         ):
             plait_model_group = CommittedModelGroup.load(
                 binding_path,
@@ -2202,6 +2206,7 @@ def initialize_model_parallel(
                 tensor_model_parallel_size,
                 pipeline_model_parallel_size,
                 decode_context_model_parallel_size or 1,
+                prefill_context_model_parallel_size,
             )
         backend = "gloo"
 
@@ -2312,7 +2317,9 @@ def initialize_model_parallel(
         backend,
         use_message_queue_broadcaster=True,
         group_name="dcp",
-        plait_model_group=plait_model_group if dcp_size > 1 else None,
+        plait_model_group=plait_model_group
+        if dcp_size > 1 or prefill_context_model_parallel_size > 1
+        else None,
     )
 
     global _PCP
@@ -2331,7 +2338,13 @@ def initialize_model_parallel(
         )
         group_ranks = [x.tolist() for x in group_ranks]
     _PCP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, group_name="pcp"
+        group_ranks,
+        get_world_group().local_rank,
+        backend,
+        group_name="pcp",
+        plait_model_group=plait_model_group
+        if prefill_context_model_parallel_size > 1
+        else None,
     )
 
     # Build the pipeline model-parallel groups.

@@ -817,8 +817,8 @@ class ParallelConfig:
             return None
         if not 0 <= rank < self.world_size:
             raise ValueError("worker rank is outside the Plait pipeline")
-        # Plait PP without DP or PCP uses consecutive TP ranks in each stage.
-        return budgets[rank // self.tensor_parallel_size]
+        stage_width = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return budgets[rank // stage_width]
 
     @staticmethod
     def has_unfinished_dp(dp_group: ProcessGroup, has_unfinished: bool) -> bool:
@@ -1120,11 +1120,9 @@ class ParallelConfig:
                 not envs.VLLM_USE_PLAIT
                 or self.pipeline_parallel_size < 2
                 or self.data_parallel_size != 1
-                or self.prefill_context_parallel_size != 1
             ):
                 raise ValueError(
-                    "--kv-cache-memory-bytes-by-stage requires Plait PP "
-                    "with DP and PCP sizes of 1"
+                    "--kv-cache-memory-bytes-by-stage requires Plait PP with DP size 1"
                 )
             if len(budgets) != self.pipeline_parallel_size or any(
                 amount <= 0 for amount in budgets
@@ -1142,22 +1140,23 @@ class ParallelConfig:
                 or self.distributed_executor_backend != "mp"
                 or self.data_parallel_size != 1
                 or self.data_parallel_size_local != 1
-                or self.prefill_context_parallel_size != 1
             ):
                 raise ValueError(
                     "--plait-tp-layout requires VLLM_USE_PLAIT=1, the multi-node "
-                    "mp executor, and DP and PCP sizes of 1"
+                    "mp executor, and DP size 1"
                 )
             if (
                 len(layout) != self.nnodes
                 or any(count < 1 for count in layout)
                 or sum(layout)
-                != self.tensor_parallel_size * self.pipeline_parallel_size
+                != self.tensor_parallel_size
+                * self.pipeline_parallel_size
+                * self.prefill_context_parallel_size
             ):
                 raise ValueError(
                     "--plait-tp-layout requires one positive worker count per "
                     "node, summing to --tensor-parallel-size times "
-                    "--pipeline-parallel-size"
+                    "--pipeline-parallel-size times --prefill-context-parallel-size"
                 )
             if self.node_rank >= self.nnodes:
                 raise ValueError("--node-rank must be less than --nnodes")

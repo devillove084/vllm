@@ -180,6 +180,7 @@ class Deployment:
             width = recipe.get("width")
             layers = recipe.get("pipeline_layers", [])
             tensor_parallel = recipe.get("tensor_parallel", 1 if layers else width)
+            prefill_context_parallel = recipe.get("prefill_context_parallel", 1)
             decode_context_parallel = recipe.get("decode_context_parallel", 1)
             egress = recipe.get("replicated_egress_bytes")
             budgets = recipe.get("kv_cache_memory_bytes_by_stage")
@@ -189,6 +190,7 @@ class Deployment:
                     "width",
                     "pipeline_layers",
                     "tensor_parallel",
+                    "prefill_context_parallel",
                     "decode_context_parallel",
                     "replicated_egress_bytes",
                     "kv_cache_memory_bytes_by_stage",
@@ -198,8 +200,10 @@ class Deployment:
                 or not isinstance(layers, list)
                 or type(tensor_parallel) is not int
                 or not 1 <= tensor_parallel <= width
-                or width % tensor_parallel
-                or (not layers and tensor_parallel != width)
+                or type(prefill_context_parallel) is not int
+                or not 1 <= prefill_context_parallel <= width
+                or width % (tensor_parallel * prefill_context_parallel)
+                or (not layers and tensor_parallel * prefill_context_parallel != width)
                 or (
                     egress is not None
                     and (
@@ -211,22 +215,28 @@ class Deployment:
                 or (
                     layers
                     and (
-                        len(layers) != width // tensor_parallel
+                        len(layers)
+                        != width // (tensor_parallel * prefill_context_parallel)
                         or len(layers) < 2
                         or any(type(layer) is not int or layer < 1 for layer in layers)
                     )
                 )
             ):
                 raise ValueError(
-                    "layout recipe needs a valid TP × PP width, layers "
+                    "layout recipe needs a valid TP × PP width, PCP size, layers "
                     "and TP AllReduce budget"
                 )
-            if (
-                type(decode_context_parallel) is not int
-                or not 1 <= decode_context_parallel <= tensor_parallel
-                or tensor_parallel % decode_context_parallel
+            if type(decode_context_parallel) is not int or decode_context_parallel < 1:
+                raise ValueError("layout recipe DCP size must be a positive integer")
+            if prefill_context_parallel == 1:
+                if tensor_parallel % decode_context_parallel:
+                    raise ValueError("layout recipe DCP size must divide TP size")
+            elif decode_context_parallel not in (
+                1,
+                prefill_context_parallel,
+                tensor_parallel * prefill_context_parallel,
             ):
-                raise ValueError("layout recipe DCP size must divide TP size")
+                raise ValueError("with PCP, DCP size must be 1, PCP, or TP × PCP")
             if budgets is not None and (
                 not layers
                 or not isinstance(budgets, list)
@@ -258,7 +268,7 @@ class Deployment:
             keys = [recipe_binding_id(base_id, recipe["width"], cap)]
             tp = recipe.get("tensor_parallel", 1)
             pp = len(recipe.get("pipeline_layers", ()))
-            if tp > 1 and pp > 1:
+            if tp > 1 and pp > 1 and recipe.get("prefill_context_parallel", 1) == 1:
                 keys.append(tensor_pipeline_binding_id(base_id, tp, pp, cap))
             for key in keys:
                 if key in bindings:
@@ -284,6 +294,7 @@ class Deployment:
         budgets = None
         tensor_parallel = None
         decode_context_parallel = 1
+        prefill_context_parallel = 1
         if "recipe" not in view and self.layout_recipes:
             raise ValueError(
                 "layout recipes require a recipe-aware Plait control plane"
@@ -298,6 +309,7 @@ class Deployment:
             layers = recipe.get("pipeline_layers", ())
             tensor_parallel = recipe.get("tensor_parallel")
             decode_context_parallel = recipe.get("decode_context_parallel", 1)
+            prefill_context_parallel = recipe.get("prefill_context_parallel", 1)
             egress = recipe.get("replicated_egress_bytes")
             budgets = recipe.get("kv_cache_memory_bytes_by_stage")
         offset = (version["epoch"] - 1) % self.epoch_ports
@@ -313,6 +325,7 @@ class Deployment:
             tuple(budgets) if budgets is not None else None,
             tensor_parallel,
             decode_context_parallel,
+            prefill_context_parallel,
         )
 
 
@@ -329,13 +342,16 @@ class Placement:
     kv_cache_memory_bytes_by_stage: tuple[int, ...] | None = None
     tensor_parallel: int | None = None
     decode_context_parallel: int = 1
+    prefill_context_parallel: int = 1
 
     @property
     def parallel_sizes(self) -> tuple[int, int]:
         pp = len(self.pipeline_layers) or 1
         tp = self.tensor_parallel
         if tp is None:
-            tp = sum(map(len, self.devices.values())) // pp
+            tp = sum(map(len, self.devices.values())) // (
+                pp * self.prefill_context_parallel
+            )
         return tp, pp
 
     @property
@@ -360,11 +376,17 @@ class Placement:
         if self.replicated_egress_bytes is not None:
             group["replicated_egress_bytes"] = self.replicated_egress_bytes
         tp, pp = self.parallel_sizes
-        if (tp > 1 and pp > 1) or self.decode_context_parallel > 1:
+        if (
+            (tp > 1 and pp > 1)
+            or self.decode_context_parallel > 1
+            or self.prefill_context_parallel > 1
+        ):
             group["tensor_parallel"] = tp
             group["pipeline_parallel"] = pp
             if self.decode_context_parallel > 1:
                 group["decode_context_parallel"] = self.decode_context_parallel
+            if self.prefill_context_parallel > 1:
+                group["prefill_context_parallel"] = self.prefill_context_parallel
             return {"host_id": host, "seeds": seeds, "model_group": group}
         axis = "pp" if self.pipeline_layers else "tp"
         return {"host_id": host, "seeds": seeds, f"{axis}_groups": [group]}
@@ -727,6 +749,13 @@ class Engine:
                 (
                     "--decode-context-parallel-size",
                     str(placement.decode_context_parallel),
+                )
+            )
+        if placement.prefill_context_parallel > 1:
+            command.extend(
+                (
+                    "--prefill-context-parallel-size",
+                    str(placement.prefill_context_parallel),
                 )
             )
         if len(nodes) > 1:

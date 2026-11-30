@@ -78,32 +78,37 @@ class CommittedModelGroup:
     tensor_parallel: int
     pipeline_parallel: int
     decode_context_parallel: int = 1
+    prefill_context_parallel: int = 1
     _axes: dict[str, "tuple[PlaitLibrary, CommHandle]"] | None = field(
         init=False, default=None
     )
 
     @classmethod
     def load(
-        cls, path: str, rank: int, tp: int, pp: int, dcp: int = 1
+        cls, path: str, rank: int, tp: int, pp: int, dcp: int = 1, pcp: int = 1
     ) -> "CommittedModelGroup":
         with open(path, encoding="utf-8") as file:
             config = json.load(file)
         model = config.get("model_group")
+        valid_decode = (
+            dcp >= 1 and tp % dcp == 0 if pcp == 1 else dcp in (1, pcp, tp * pcp)
+        )
         if (
             not isinstance(model, dict)
             or "tp_groups" in config
             or "pp_groups" in config
-            or tp < 2
+            or tp < 1
             or pp < 1
-            or not 1 <= dcp <= tp
-            or tp % dcp
-            or (pp == 1 and dcp == 1)
+            or pcp < 1
+            or not valid_decode
+            or (pcp == 1 and dcp == 1 and (tp == 1 or pp == 1))
             or model.get("tensor_parallel") != tp
             or model.get("pipeline_parallel") != pp
             or model.get("decode_context_parallel", 1) != dcp
+            or model.get("prefill_context_parallel", 1) != pcp
         ):
             raise ValueError("committed Plait model group differs from vLLM axes")
-        layout = list(range(tp * pp))
+        layout = list(range(tp * pp * pcp))
         binding = CommittedGroup.from_descriptor(config, model)
         if (
             model.get("ranks") != layout
@@ -113,35 +118,66 @@ class CommittedModelGroup:
             or binding.devices[rank][0] != config["host_id"].lower()
         ):
             raise ValueError("committed Plait device layout differs from vLLM workers")
-        return cls(binding, rank, tp, pp, dcp)
+        return cls(binding, rank, tp, pp, dcp, pcp)
 
     def take_axis(
         self, axis: str, ranks: list[int], device: "torch.device"
     ) -> "tuple[CommittedGroup, tuple[PlaitLibrary, CommHandle]]":
         from vllm.distributed.device_communicators.pynccl import (
+            join_committed_context_group,
             join_committed_decode_context_group,
             join_committed_model_group,
         )
 
-        stage, slot = divmod(self.rank, self.tensor_parallel)
+        tp = self.tensor_parallel
+        pcp = self.prefill_context_parallel
+        stage_width = tp * pcp
+        local = self.rank % stage_width
+        stage_start = self.rank - local
+        prefill_slot, tensor_slot = divmod(local, tp)
         if axis == "tp":
-            begin = stage * self.tensor_parallel
-            expected = range(begin, begin + self.tensor_parallel)
+            begin = self.rank - tensor_slot
+            expected = range(begin, begin + tp)
             binding = self.binding
         elif axis == "pp":
-            width = self.tensor_parallel * self.pipeline_parallel
-            expected = range(slot, width, self.tensor_parallel)
+            width = stage_width * self.pipeline_parallel
+            expected = range(local, width, stage_width)
             binding = replace(self.binding, compute_calibration=None)
-        elif axis == "dcp" and self.decode_context_parallel > 1:
-            start = self.rank - slot % self.decode_context_parallel
-            expected = range(start, start + self.decode_context_parallel)
+        elif axis == "dcp":
+            dcp = self.decode_context_parallel
+            position = tensor_slot * pcp + prefill_slot
+            start = position - position % dcp
+            expected = (
+                stage_start + index % pcp * tp + index // pcp
+                for index in range(start, start + dcp)
+            )
+            binding = replace(self.binding, compute_calibration=None)
+        elif axis == "pcp" and pcp > 1:
+            expected = range(stage_start + tensor_slot, stage_start + stage_width, tp)
             binding = replace(self.binding, compute_calibration=None)
         else:
             raise ValueError("expected a committed model-parallel communicator")
         if ranks != list(expected):
             raise ValueError(f"committed Plait {axis.upper()} slots differ from vLLM")
         if self._axes is None:
-            if self.decode_context_parallel > 1:
+            if pcp > 1:
+                library, tensor, pipeline, decode, prefill = (
+                    join_committed_context_group(
+                        device,
+                        self.binding,
+                        self.rank,
+                        tp,
+                        pcp,
+                        self.decode_context_parallel,
+                    )
+                )
+                self._axes = {
+                    "tp": (library, tensor),
+                    "pp": (library, pipeline),
+                    "dcp": (library, decode),
+                    "pcp": (library, prefill),
+                }
+            elif self.decode_context_parallel > 1:
                 library, tensor, pipeline, context = (
                     join_committed_decode_context_group(
                         device,
@@ -201,6 +237,8 @@ def agree_on_plait_layout(
     layout = ",".join(str(count) for count in config.plait_tp_layout).encode()
     if (
         config.pipeline_parallel_size > 1
+        or config.prefill_context_parallel_size > 1
+        or config.decode_context_parallel_size > 1
         or seeded_resume
         or checkpoint_admission
         or checkpoint_peer_budget
@@ -211,6 +249,12 @@ def agree_on_plait_layout(
             "pp": config.pipeline_parallel_size,
             "layers": envs.VLLM_PP_LAYER_PARTITION,
         }
+        if (
+            config.prefill_context_parallel_size > 1
+            or config.decode_context_parallel_size > 1
+        ):
+            plan["pcp"] = config.prefill_context_parallel_size
+            plan["dcp"] = config.decode_context_parallel_size
         if seeded_resume:
             plan["seeded_resume"] = True
         if checkpoint_admission:
