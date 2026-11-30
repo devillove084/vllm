@@ -1532,6 +1532,9 @@ def init_model_parallel_group(
     binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG if uses_binding else None
     if binding_path is not None and not use_plait:
         raise ValueError("VLLM_PLAIT_TP_GROUP_CONFIG requires Plait communication")
+    order_options = {}
+    if group_name == "dcp" and any(ranks != sorted(ranks) for ranks in group_ranks):
+        order_options["preserve_rank_order"] = True
     group = GroupCoordinator(
         group_ranks=group_ranks,
         local_rank=local_rank,
@@ -1540,8 +1543,7 @@ def init_model_parallel_group(
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
         use_all2all=use_all2all,
-        preserve_rank_order=group_name == "dcp"
-        and any(ranks != sorted(ranks) for ranks in group_ranks),
+        **order_options,
     )
     if use_plait and (group.world_size > 1 or binding_path is not None):
         from vllm.distributed.device_communicators.plait_communicator import (
