@@ -60,35 +60,38 @@ class ActiveGroupDirectory:
 
     def refresh(self) -> Endpoint | None:
         with self.refresh_lock:
-            sent = time.monotonic()
-            result = self.control.request(
-                {
-                    "request": self.observation,
-                    "group": self.group,
-                    "id": self.control.next_operation_id(),
-                }
-            )["result"]
-            if result.get("Err") == {"NoActiveGroup": self.group}:
-                with self.lock:
-                    self.current = None
-                    self.closed = True
-                return None
+            return self._refresh_locked()
 
-            view = result["Ok"]
-            version = view["version"]
-            epoch = version["epoch"]
-            if version["group"] != self.group or type(epoch) is not int or epoch < 1:
-                raise ValueError("control returned a different group")
-            endpoint, closed = self.resolve(view, epoch)
-
+    def _refresh_locked(self) -> Endpoint | None:
+        sent = time.monotonic()
+        result = self.control.request(
+            {
+                "request": self.observation,
+                "group": self.group,
+                "id": self.control.next_operation_id(),
+            }
+        )["result"]
+        if result.get("Err") == {"NoActiveGroup": self.group}:
             with self.lock:
-                if epoch < self.epoch or (epoch == self.epoch and self.closed):
-                    return None
-                self.epoch = epoch
-                self.current = endpoint
-                self.closed = closed
-                self.until = sent + DIRECTORY_READ_TTL
-                return endpoint if time.monotonic() < self.until else None
+                self.current = None
+                self.closed = True
+            return None
+
+        view = result["Ok"]
+        version = view["version"]
+        epoch = version["epoch"]
+        if version["group"] != self.group or type(epoch) is not int or epoch < 1:
+            raise ValueError("control returned a different group")
+        endpoint, closed = self.resolve(view, epoch)
+
+        with self.lock:
+            if epoch < self.epoch or (epoch == self.epoch and self.closed):
+                return None
+            self.epoch = epoch
+            self.current = endpoint
+            self.closed = closed
+            self.until = sent + DIRECTORY_READ_TTL
+            return endpoint if time.monotonic() < self.until else None
 
     def endpoint_at(self, url: str, epoch: int) -> Endpoint:
         return Endpoint.parse(
@@ -137,13 +140,28 @@ class NativeGroupDirectory(ActiveGroupDirectory):
     ) -> None:
         super().__init__(model, group, control)
         self.routes = routes
+        self._admission_sequence = 0
+        self._observed_through = 0
+        self._admission_route: Endpoint | None = None
+
+    def _refresh_locked(self) -> Endpoint | None:
+        # Capture the waiting attempts before issuing the ordered observation.
+        # New arrivals must wait for a later observation.
+        with self.lock:
+            self._observed_through = self._admission_sequence
+        self._admission_route = None
+        self._admission_route = super()._refresh_locked()
+        return self._admission_route
 
     def admission_endpoint(self) -> Endpoint | None:
-        # Activation can commit before the old engine sees its drain marker.
-        # An ordered observation selects the epoch for this forwarding attempt.
-        with contextlib.suppress(*DIRECTORY_ERRORS):
-            return self.refresh()
-        return None
+        with self.lock:
+            self._admission_sequence += 1
+            attempt = self._admission_sequence
+        with self.refresh_lock:
+            if attempt > self._observed_through:
+                with contextlib.suppress(*DIRECTORY_ERRORS):
+                    self._refresh_locked()
+            return self._admission_route if time.monotonic() < self.until else None
 
     def resolve(self, view: dict, epoch: int) -> tuple[Endpoint | None, bool]:
         if view["phase"] != "Active":

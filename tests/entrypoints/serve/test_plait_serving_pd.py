@@ -843,6 +843,94 @@ class DirectoryTest(unittest.TestCase):
             self.assertEqual(directory.endpoint().epoch, 2)
             self.assertEqual(control.request.call_args.args[0]["request"], "observe")
 
+    def _wait_for_native_attempts(self, directory, expected):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with directory.lock:
+                if directory._admission_sequence == expected:
+                    return
+            time.sleep(0.001)
+        self.fail("native forwarding attempts did not register")
+
+    def test_native_admission_shares_a_read_across_waiting_attempts(self):
+        group = bytes(16)
+        active = {
+            "result": {
+                "Ok": {
+                    "version": {"group": list(group), "epoch": 1},
+                    "phase": "Active",
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            routes = Path(folder) / "routes.json"
+            routes.write_text('{"1":"http://127.0.0.1:8001"}')
+            for unavailable in (False, True):
+                with self.subTest(unavailable=unavailable):
+                    control = Mock()
+                    control.request.return_value = active
+                    directory = aggregate.NativeGroupDirectory(
+                        "test", group, control, routes
+                    )
+                    directory.refresh()
+                    control.request.reset_mock()
+                    if unavailable:
+                        control.request.side_effect = ControlError("unavailable")
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        with directory.refresh_lock:
+                            waiting = [
+                                pool.submit(directory.admission_endpoint)
+                                for _ in range(3)
+                            ]
+                            self._wait_for_native_attempts(directory, 3)
+                        selected = [future.result(timeout=2) for future in waiting]
+                    control.request.assert_called_once()
+                    self.assertEqual(directory.endpoint().epoch, 1)
+                    self.assertEqual(
+                        [route.epoch if route else None for route in selected],
+                        [None if unavailable else 1] * 3,
+                    )
+
+    def test_native_arrival_during_a_read_selects_the_next_epoch(self):
+        group = bytes(16)
+        read_started = threading.Event()
+        release_read = threading.Event()
+        calls = iter((1, 2))
+
+        def observe(_request):
+            epoch = next(calls)
+            if epoch == 1:
+                read_started.set()
+                self.assertTrue(release_read.wait(2))
+            return {
+                "result": {
+                    "Ok": {
+                        "version": {"group": list(group), "epoch": epoch},
+                        "phase": "Active",
+                    }
+                }
+            }
+
+        control = Mock()
+        control.request.side_effect = observe
+        with tempfile.TemporaryDirectory() as folder:
+            routes = Path(folder) / "routes.json"
+            routes.write_text(
+                '{"1":"http://127.0.0.1:8001","2":"http://127.0.0.1:8002"}'
+            )
+            directory = aggregate.NativeGroupDirectory("test", group, control, routes)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                original = pool.submit(directory.admission_endpoint)
+                try:
+                    self.assertTrue(read_started.wait(2))
+                    successor = pool.submit(directory.admission_endpoint)
+                    self._wait_for_native_attempts(directory, 2)
+                finally:
+                    release_read.set()
+                self.assertEqual(original.result(timeout=2).epoch, 1)
+                self.assertEqual(successor.result(timeout=2).epoch, 2)
+        self.assertEqual(control.request.call_count, 2)
+
     def test_aggregate_route_never_reopens_a_replaced_or_closed_epoch(self):
         group = bytes(16)
 
