@@ -200,6 +200,58 @@ class TestPlaitDeployment(unittest.TestCase):
             assert model.take_axis("pp", [1, 3], device)[1] == (library, pp)
             join.assert_called_once_with(device, model.binding, 3, 2)
 
+    def test_decode_context_recipe_shares_its_version_and_uses_separate_axes(self):
+        recipe_id = "05" * 16
+        recipe = {"width": 4, "tensor_parallel": 4, "decode_context_parallel": 2}
+        config = replace(self.config, layout_recipes={recipe_id: recipe})
+        view = {
+            **self.view,
+            "grants": [
+                {"device": {"node": [1] * 16, "ordinal": slot}} for slot in range(4)
+            ],
+            "recipe": list(bytes.fromhex(recipe_binding_id(recipe_id, 4, None))),
+        }
+        self.control.observe.return_value = view
+        placement = config.place(view)
+        engine = Engine(["vllm"], "/models/example", "CUDA_VISIBLE_DEVICES", [], {})
+        deploy = "vllm.entrypoints.serve.plait_deploy"
+        pynccl = "vllm.distributed.device_communicators.pynccl"
+        library, tp, pp, dcp = (object() for _ in range(4))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(f"{deploy}.psutil.net_if_addrs", return_value={}),
+            patch(f"{deploy}.subprocess.Popen") as spawn,
+            patch(
+                f"{pynccl}.join_committed_decode_context_group",
+                return_value=(library, tp, pp, dcp),
+            ) as join,
+        ):
+            worker = engine.start(
+                config, placement, self.first, Path(directory), self.control
+            )
+            assert isinstance(worker, WorkerProcess)
+            self.addCleanup(worker.lock.close)
+            command = spawn.call_args.args[0]
+            assert command[command.index("--decode-context-parallel-size") + 1] == "2"
+            path = spawn.call_args.kwargs["env"]["VLLM_PLAIT_TP_GROUP_CONFIG"]
+            model = CommittedModelGroup.load(path, 3, 4, 1, 2)
+            device = Mock()
+            with self.assertRaisesRegex(ValueError, "DCP slots"):
+                model.take_axis("dcp", [1, 3], device)
+            assert model.take_axis("tp", [0, 1, 2, 3], device)[1] == (library, tp)
+            assert model.take_axis("pp", [3], device)[1] == (library, pp)
+            assert model.take_axis("dcp", [2, 3], device)[1] == (library, dcp)
+            join.assert_called_once_with(device, model.binding, 3, 4, 2)
+            assert model.binding.version == placement.version_text
+            with self.assertRaisesRegex(ValueError, "differs from vLLM axes"):
+                CommittedModelGroup.load(path, 3, 4, 1, 4)
+
+        with self.assertRaisesRegex(ValueError, "DCP size must divide TP size"):
+            replace(
+                self.config,
+                layout_recipes={recipe_id: {**recipe, "decode_context_parallel": 3}},
+            )
+
     def test_mixed_recipe_binding_rejects_the_wrong_geometry_at_the_same_width(self):
         base_id = "05" * 16
         grants = [

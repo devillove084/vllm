@@ -74,6 +74,28 @@ def join_committed_model_group(
     return library, tensor, pipeline
 
 
+def join_committed_decode_context_group(
+    device: torch.device,
+    group: "CommittedGroup",
+    rank: int,
+    tensor_parallel: int,
+    decode_context_parallel: int,
+) -> "tuple[PlaitLibrary, CommHandle, CommHandle, CommHandle]":
+    library = _load_collective_library(None, device)
+    with torch.accelerator.device_index(device.index):
+        tensor, pipeline, context = library.join_versioned_decode_context_group(
+            get_ip(),
+            group.seeds,
+            group.version,
+            group.devices,
+            rank,
+            tensor_parallel,
+            decode_context_parallel,
+            replicated_egress_bytes=group.replicated_egress_bytes,
+        )
+    return library, tensor, pipeline, context
+
+
 def _stream_pointer(stream) -> cudaStream_t:
     if hasattr(stream, "npu_stream"):
         # torch_npu can queue work on the host before it reaches the ACL stream.

@@ -71,18 +71,21 @@ class CommittedGroup:
 
 @dataclass
 class CommittedModelGroup:
-    """Hold both native axes until vLLM takes ownership of each handle."""
+    """Hold the native axes until vLLM takes ownership of each handle."""
 
     binding: CommittedGroup
     rank: int
     tensor_parallel: int
     pipeline_parallel: int
+    decode_context_parallel: int = 1
     _axes: dict[str, "tuple[PlaitLibrary, CommHandle]"] | None = field(
         init=False, default=None
     )
 
     @classmethod
-    def load(cls, path: str, rank: int, tp: int, pp: int) -> "CommittedModelGroup":
+    def load(
+        cls, path: str, rank: int, tp: int, pp: int, dcp: int = 1
+    ) -> "CommittedModelGroup":
         with open(path, encoding="utf-8") as file:
             config = json.load(file)
         model = config.get("model_group")
@@ -91,11 +94,15 @@ class CommittedModelGroup:
             or "tp_groups" in config
             or "pp_groups" in config
             or tp < 2
-            or pp < 2
+            or pp < 1
+            or not 1 <= dcp <= tp
+            or tp % dcp
+            or (pp == 1 and dcp == 1)
             or model.get("tensor_parallel") != tp
             or model.get("pipeline_parallel") != pp
+            or model.get("decode_context_parallel", 1) != dcp
         ):
-            raise ValueError("committed Plait model group differs from vLLM TP × PP")
+            raise ValueError("committed Plait model group differs from vLLM axes")
         layout = list(range(tp * pp))
         binding = CommittedGroup.from_descriptor(config, model)
         if (
@@ -106,12 +113,13 @@ class CommittedModelGroup:
             or binding.devices[rank][0] != config["host_id"].lower()
         ):
             raise ValueError("committed Plait device layout differs from vLLM workers")
-        return cls(binding, rank, tp, pp)
+        return cls(binding, rank, tp, pp, dcp)
 
     def take_axis(
         self, axis: str, ranks: list[int], device: "torch.device"
     ) -> "tuple[CommittedGroup, tuple[PlaitLibrary, CommHandle]]":
         from vllm.distributed.device_communicators.pynccl import (
+            join_committed_decode_context_group,
             join_committed_model_group,
         )
 
@@ -124,15 +132,35 @@ class CommittedModelGroup:
             width = self.tensor_parallel * self.pipeline_parallel
             expected = range(slot, width, self.tensor_parallel)
             binding = replace(self.binding, compute_calibration=None)
+        elif axis == "dcp" and self.decode_context_parallel > 1:
+            start = self.rank - slot % self.decode_context_parallel
+            expected = range(start, start + self.decode_context_parallel)
+            binding = replace(self.binding, compute_calibration=None)
         else:
-            raise ValueError("expected a TP or PP communicator")
+            raise ValueError("expected a committed model-parallel communicator")
         if ranks != list(expected):
             raise ValueError(f"committed Plait {axis.upper()} slots differ from vLLM")
         if self._axes is None:
-            library, tensor, pipeline = join_committed_model_group(
-                device, self.binding, self.rank, self.tensor_parallel
-            )
-            self._axes = {"tp": (library, tensor), "pp": (library, pipeline)}
+            if self.decode_context_parallel > 1:
+                library, tensor, pipeline, context = (
+                    join_committed_decode_context_group(
+                        device,
+                        self.binding,
+                        self.rank,
+                        self.tensor_parallel,
+                        self.decode_context_parallel,
+                    )
+                )
+                self._axes = {
+                    "tp": (library, tensor),
+                    "pp": (library, pipeline),
+                    "dcp": (library, context),
+                }
+            else:
+                library, tensor, pipeline = join_committed_model_group(
+                    device, self.binding, self.rank, self.tensor_parallel
+                )
+                self._axes = {"tp": (library, tensor), "pp": (library, pipeline)}
         return binding, self._axes.pop(axis)
 
 

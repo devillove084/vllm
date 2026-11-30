@@ -180,6 +180,7 @@ class Deployment:
             width = recipe.get("width")
             layers = recipe.get("pipeline_layers", [])
             tensor_parallel = recipe.get("tensor_parallel", 1 if layers else width)
+            decode_context_parallel = recipe.get("decode_context_parallel", 1)
             egress = recipe.get("replicated_egress_bytes")
             budgets = recipe.get("kv_cache_memory_bytes_by_stage")
             if (
@@ -188,6 +189,7 @@ class Deployment:
                     "width",
                     "pipeline_layers",
                     "tensor_parallel",
+                    "decode_context_parallel",
                     "replicated_egress_bytes",
                     "kv_cache_memory_bytes_by_stage",
                 }
@@ -219,6 +221,12 @@ class Deployment:
                     "layout recipe needs a valid TP × PP width, layers "
                     "and TP AllReduce budget"
                 )
+            if (
+                type(decode_context_parallel) is not int
+                or not 1 <= decode_context_parallel <= tensor_parallel
+                or tensor_parallel % decode_context_parallel
+            ):
+                raise ValueError("layout recipe DCP size must divide TP size")
             if budgets is not None and (
                 not layers
                 or not isinstance(budgets, list)
@@ -275,6 +283,7 @@ class Deployment:
         egress = None
         budgets = None
         tensor_parallel = None
+        decode_context_parallel = 1
         if "recipe" not in view and self.layout_recipes:
             raise ValueError(
                 "layout recipes require a recipe-aware Plait control plane"
@@ -288,6 +297,7 @@ class Deployment:
                 )
             layers = recipe.get("pipeline_layers", ())
             tensor_parallel = recipe.get("tensor_parallel")
+            decode_context_parallel = recipe.get("decode_context_parallel", 1)
             egress = recipe.get("replicated_egress_bytes")
             budgets = recipe.get("kv_cache_memory_bytes_by_stage")
         offset = (version["epoch"] - 1) % self.epoch_ports
@@ -302,6 +312,7 @@ class Deployment:
             egress,
             tuple(budgets) if budgets is not None else None,
             tensor_parallel,
+            decode_context_parallel,
         )
 
 
@@ -317,6 +328,7 @@ class Placement:
     replicated_egress_bytes: int | None = None
     kv_cache_memory_bytes_by_stage: tuple[int, ...] | None = None
     tensor_parallel: int | None = None
+    decode_context_parallel: int = 1
 
     @property
     def parallel_sizes(self) -> tuple[int, int]:
@@ -348,9 +360,11 @@ class Placement:
         if self.replicated_egress_bytes is not None:
             group["replicated_egress_bytes"] = self.replicated_egress_bytes
         tp, pp = self.parallel_sizes
-        if tp > 1 and pp > 1:
+        if (tp > 1 and pp > 1) or self.decode_context_parallel > 1:
             group["tensor_parallel"] = tp
             group["pipeline_parallel"] = pp
+            if self.decode_context_parallel > 1:
+                group["decode_context_parallel"] = self.decode_context_parallel
             return {"host_id": host, "seeds": seeds, "model_group": group}
         axis = "pp" if self.pipeline_layers else "tp"
         return {"host_id": host, "seeds": seeds, f"{axis}_groups": [group]}
@@ -706,6 +720,13 @@ class Engine:
                 (
                     "--kv-cache-memory-bytes-by-stage",
                     *map(str, placement.kv_cache_memory_bytes_by_stage),
+                )
+            )
+        if placement.decode_context_parallel > 1:
+            command.extend(
+                (
+                    "--decode-context-parallel-size",
+                    str(placement.decode_context_parallel),
                 )
             )
         if len(nodes) > 1:

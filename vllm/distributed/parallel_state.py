@@ -1522,9 +1522,10 @@ def init_model_parallel_group(
         and use_device_communicator
         and (group_name in ("tp", "pp", "dcp", "pcp") or plait_expert_group)
     )
-    binding_path = (
-        envs.VLLM_PLAIT_TP_GROUP_CONFIG if group_name in ("tp", "pp") else None
+    uses_binding = group_name in ("tp", "pp") or (
+        group_name == "dcp" and plait_model_group is not None
     )
+    binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG if uses_binding else None
     if binding_path is not None and not use_plait:
         raise ValueError("VLLM_PLAIT_TP_GROUP_CONFIG requires Plait communication")
     group = GroupCoordinator(
@@ -2171,10 +2172,8 @@ def initialize_model_parallel(
                 "Plait requires a complete model world and MoE EP for DP > 1"
             )
         decode_context_parallel = decode_context_model_parallel_size not in (None, 1)
-        if binding_path is not None and (
-            prefill_context_model_parallel_size != 1 or decode_context_parallel
-        ):
-            raise ValueError("Plait context axes require an unbound peer group")
+        if binding_path is not None and prefill_context_model_parallel_size != 1:
+            raise ValueError("Plait PCP requires an unbound peer group")
         if decode_context_parallel and parallel_config.dcp_comm_backend == "a2a":
             raise ValueError("Plait DCP requires the all-gather/reduce-scatter backend")
         if expert_parallel and (
@@ -2195,13 +2194,14 @@ def initialize_model_parallel(
         if (
             binding_path is not None
             and tensor_model_parallel_size > 1
-            and pipeline_model_parallel_size > 1
+            and (pipeline_model_parallel_size > 1 or decode_context_parallel)
         ):
             plait_model_group = CommittedModelGroup.load(
                 binding_path,
                 rank,
                 tensor_model_parallel_size,
                 pipeline_model_parallel_size,
+                decode_context_model_parallel_size or 1,
             )
         backend = "gloo"
 
@@ -2312,6 +2312,7 @@ def initialize_model_parallel(
         backend,
         use_message_queue_broadcaster=True,
         group_name="dcp",
+        plait_model_group=plait_model_group if dcp_size > 1 else None,
     )
 
     global _PCP
