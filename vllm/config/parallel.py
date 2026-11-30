@@ -1119,10 +1119,10 @@ class ParallelConfig:
             if (
                 not envs.VLLM_USE_PLAIT
                 or self.pipeline_parallel_size < 2
-                or self.data_parallel_size != 1
+                or (self.data_parallel_size > 1 and not self.enable_expert_parallel)
             ):
                 raise ValueError(
-                    "--kv-cache-memory-bytes-by-stage requires Plait PP with DP size 1"
+                    "--kv-cache-memory-bytes-by-stage requires Plait PP"
                 )
             if len(budgets) != self.pipeline_parallel_size or any(
                 amount <= 0 for amount in budgets

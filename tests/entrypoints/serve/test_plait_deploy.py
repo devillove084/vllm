@@ -352,8 +352,85 @@ class TestPlaitDeployment(unittest.TestCase):
                 view["recipe"] = list(bytes.fromhex(recipe_binding_id(base_id, 6, cap)))
                 assert matching.place(view).parallel_sizes == (2, 3)
 
+    def test_expert_recipe_binds_data_and_expert_scopes_across_hosts(self):
+        recipe = "06" * 16
+        self.config = replace(
+            self.config,
+            layout_recipes={
+                recipe: {
+                    "width": 4,
+                    "tensor_parallel": 2,
+                    "data_parallel": 2,
+                    "expert_parallel": True,
+                }
+            },
+        )
+        self.view["recipe"] = list(bytes.fromhex(recipe))
+        with self.assertRaisesRegex(ValueError, "missing launch definition"):
+            self.config.place(self.view)
+        self.view["grants"].append({"device": {"node": [1] * 16, "ordinal": 7}})
+        placement = self.config.place(self.view)
+        engine = Engine(["vllm"], "/models/example", "CUDA_VISIBLE_DEVICES", [], {})
+        deploy = "vllm.entrypoints.serve.plait_deploy"
+        join_path = (
+            "vllm.distributed.device_communicators.pynccl.join_committed_expert_group"
+        )
+        handles = tuple(object() for _ in range(6))
+        library = object()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(f"{deploy}.psutil.net_if_addrs", return_value={}),
+            patch(f"{deploy}.subprocess.Popen") as spawn,
+            patch(join_path, return_value=(library, handles)) as join,
+        ):
+            worker = engine.start(
+                self.config, placement, self.second, Path(directory), self.control
+            )
+            assert isinstance(worker, WorkerProcess)
+            self.addCleanup(worker.lock.close)
+            command = spawn.call_args.args[0]
+            assert "--enable-expert-parallel" in command
+            assert "--headless" in command
+            assert "--nnodes" not in command
+            for flag, value in [
+                ("--data-parallel-size", "2"),
+                ("--data-parallel-size-local", "1"),
+                ("--data-parallel-start-rank", "1"),
+                ("--data-parallel-rpc-port", "8201"),
+                ("--data-parallel-address", "192.0.2.1"),
+            ]:
+                assert command[command.index(flag) + 1] == value
+            descriptor = spawn.call_args.kwargs["env"]["VLLM_PLAIT_TP_GROUP_CONFIG"]
+            model = CommittedModelGroup.load(descriptor, 3, 2, 1, dp=2, ep=True)
+            device = object()
+            with self.assertRaisesRegex(ValueError, "EP slots differ"):
+                model.take_axis("ep", [2, 3], device)
+            expected = {
+                "tp": ([2, 3], handles[0]),
+                "pp": ([3], handles[1]),
+                "dp": ([1, 3], handles[4]),
+                "ep": ([0, 1, 2, 3], handles[5]),
+            }
+            for name, (ranks, handle) in expected.items():
+                binding, axis = model.take_axis(name, ranks, device)
+                assert binding.version == placement.version_text
+                assert axis == (library, handle)
+            join.assert_called_once_with(device, model.binding, 3, (2, 1, 1, 2))
+        self.view["grants"][-1]["device"]["node"] = [2] * 16
+        with self.assertRaisesRegex(ValueError, "each MoE DP replica"):
+            self.config.place(self.view)
+
+    def test_expert_recipe_rejects_coupled_dense_replicas(self):
+        with self.assertRaisesRegex(ValueError, "require a valid MoE EP recipe"):
+            replace(
+                self.config,
+                layout_recipes={
+                    "06" * 16: {"width": 2, "tensor_parallel": 1, "data_parallel": 2}
+                },
+            )
+
     def test_mixed_recipe_rejects_a_nonrectangular_width(self):
-        with self.assertRaisesRegex(ValueError, "valid TP × PP width"):
+        with self.assertRaisesRegex(ValueError, "valid DP × PP × PCP × TP width"):
             replace(
                 self.config,
                 layout_recipes={

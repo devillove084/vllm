@@ -1527,7 +1527,7 @@ def init_model_parallel_group(
         and (group_name in ("tp", "pp", "dcp", "pcp") or plait_expert_group)
     )
     uses_binding = group_name in ("tp", "pp") or (
-        group_name in ("pcp", "dcp") and plait_model_group is not None
+        group_name in ("pcp", "dcp", "dp", "ep") and plait_model_group is not None
     )
     binding_path = envs.VLLM_PLAIT_TP_GROUP_CONFIG if uses_binding else None
     if binding_path is not None and not use_plait:
@@ -2181,14 +2181,13 @@ def initialize_model_parallel(
         if decode_context_parallel and parallel_config.dcp_comm_backend == "a2a":
             raise ValueError("Plait DCP requires the all-gather/reduce-scatter backend")
         if expert_parallel and (
-            binding_path is not None
-            or parallel_config.enable_eplb
+            parallel_config.enable_eplb
             or parallel_config.all2all_backend
             not in ("allgather_reducescatter", "naive")
         ):
             raise ValueError(
                 "Plait EP requires the all-gather/reduce-scatter backend "
-                "with static membership and no committed TP/PP descriptor"
+                "with fixed expert placement within each group version"
             )
         if (
             pipeline_model_parallel_size > 1
@@ -2196,7 +2195,8 @@ def initialize_model_parallel(
         ):
             raise ValueError("Plait pipeline parallelism requires the mp executor")
         if binding_path is not None and (
-            prefill_context_model_parallel_size > 1
+            expert_parallel
+            or prefill_context_model_parallel_size > 1
             or decode_context_parallel
             or (tensor_model_parallel_size > 1 and pipeline_model_parallel_size > 1)
         ):
@@ -2207,6 +2207,8 @@ def initialize_model_parallel(
                 pipeline_model_parallel_size,
                 decode_context_model_parallel_size or 1,
                 prefill_context_model_parallel_size,
+                data_parallel_size,
+                expert_parallel,
             )
         backend = "gloo"
 
@@ -2388,6 +2390,9 @@ def initialize_model_parallel(
             get_world_group().local_rank,
             backend,
             group_name="dp",
+            plait_model_group=plait_model_group
+            if parallel_config.enable_expert_parallel
+            else None,
             plait_expert_group=parallel_config.enable_expert_parallel,
         )
 
@@ -2424,6 +2429,9 @@ def initialize_model_parallel(
                 backend,
                 group_name="ep",
                 use_all2all=use_all2all,
+                plait_model_group=plait_model_group
+                if parallel_config.enable_expert_parallel
+                else None,
                 plait_expert_group=parallel_config.enable_expert_parallel,
             )
 

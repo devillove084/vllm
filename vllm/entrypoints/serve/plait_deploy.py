@@ -179,7 +179,17 @@ class Deployment:
                 raise ValueError("layout_recipes must map IDs to recipe objects")
             width = recipe.get("width")
             layers = recipe.get("pipeline_layers", [])
-            tensor_parallel = recipe.get("tensor_parallel", 1 if layers else width)
+            data_parallel = recipe.get("data_parallel", 1)
+            expert_parallel = recipe.get("expert_parallel", False)
+            if (
+                type(data_parallel) is not int
+                or data_parallel < 1
+                or type(expert_parallel) is not bool
+                or (data_parallel > 1 and not expert_parallel)
+            ):
+                raise ValueError("coupled data replicas require a valid MoE EP recipe")
+            default_tp = width // data_parallel if type(width) is int else width
+            tensor_parallel = recipe.get("tensor_parallel", 1 if layers else default_tp)
             prefill_context_parallel = recipe.get("prefill_context_parallel", 1)
             decode_context_parallel = recipe.get("decode_context_parallel", 1)
             egress = recipe.get("replicated_egress_bytes")
@@ -192,6 +202,8 @@ class Deployment:
                     "tensor_parallel",
                     "prefill_context_parallel",
                     "decode_context_parallel",
+                    "data_parallel",
+                    "expert_parallel",
                     "replicated_egress_bytes",
                     "kv_cache_memory_bytes_by_stage",
                 }
@@ -202,8 +214,12 @@ class Deployment:
                 or not 1 <= tensor_parallel <= width
                 or type(prefill_context_parallel) is not int
                 or not 1 <= prefill_context_parallel <= width
-                or width % (tensor_parallel * prefill_context_parallel)
-                or (not layers and tensor_parallel * prefill_context_parallel != width)
+                or width % (tensor_parallel * prefill_context_parallel * data_parallel)
+                or (
+                    not layers
+                    and tensor_parallel * prefill_context_parallel * data_parallel
+                    != width
+                )
                 or (
                     egress is not None
                     and (
@@ -216,14 +232,15 @@ class Deployment:
                     layers
                     and (
                         len(layers)
-                        != width // (tensor_parallel * prefill_context_parallel)
+                        != width
+                        // (tensor_parallel * prefill_context_parallel * data_parallel)
                         or len(layers) < 2
                         or any(type(layer) is not int or layer < 1 for layer in layers)
                     )
                 )
             ):
                 raise ValueError(
-                    "layout recipe needs a valid TP × PP width, PCP size, layers "
+                    "layout recipe needs a valid DP × PP × PCP × TP width, layers "
                     "and TP AllReduce budget"
                 )
             if type(decode_context_parallel) is not int or decode_context_parallel < 1:
@@ -268,7 +285,12 @@ class Deployment:
             keys = [recipe_binding_id(base_id, recipe["width"], cap)]
             tp = recipe.get("tensor_parallel", 1)
             pp = len(recipe.get("pipeline_layers", ()))
-            if tp > 1 and pp > 1 and recipe.get("prefill_context_parallel", 1) == 1:
+            if (
+                tp > 1
+                and pp > 1
+                and recipe.get("prefill_context_parallel", 1) == 1
+                and recipe.get("data_parallel", 1) == 1
+            ):
                 keys.append(tensor_pipeline_binding_id(base_id, tp, pp, cap))
             for key in keys:
                 if key in bindings:
@@ -295,6 +317,8 @@ class Deployment:
         tensor_parallel = None
         decode_context_parallel = 1
         prefill_context_parallel = 1
+        data_parallel = 1
+        expert_parallel = False
         if "recipe" not in view and self.layout_recipes:
             raise ValueError(
                 "layout recipes require a recipe-aware Plait control plane"
@@ -310,8 +334,14 @@ class Deployment:
             tensor_parallel = recipe.get("tensor_parallel")
             decode_context_parallel = recipe.get("decode_context_parallel", 1)
             prefill_context_parallel = recipe.get("prefill_context_parallel", 1)
+            data_parallel = recipe.get("data_parallel", 1)
+            expert_parallel = recipe.get("expert_parallel", False)
             egress = recipe.get("replicated_egress_bytes")
             budgets = recipe.get("kv_cache_memory_bytes_by_stage")
+        if data_parallel > 1:
+            replica_width = width // data_parallel
+            if any(len(local) % replica_width for local in ordered.values()):
+                raise ValueError("each MoE DP replica must fit on one host")
         offset = (version["epoch"] - 1) % self.epoch_ports
         return Placement(
             version,
@@ -326,6 +356,8 @@ class Deployment:
             tensor_parallel,
             decode_context_parallel,
             prefill_context_parallel,
+            data_parallel,
+            expert_parallel,
         )
 
 
@@ -343,6 +375,8 @@ class Placement:
     tensor_parallel: int | None = None
     decode_context_parallel: int = 1
     prefill_context_parallel: int = 1
+    data_parallel: int = 1
+    expert_parallel: bool = False
 
     @property
     def parallel_sizes(self) -> tuple[int, int]:
@@ -350,7 +384,7 @@ class Placement:
         tp = self.tensor_parallel
         if tp is None:
             tp = sum(map(len, self.devices.values())) // (
-                pp * self.prefill_context_parallel
+                self.data_parallel * pp * self.prefill_context_parallel
             )
         return tp, pp
 
@@ -380,6 +414,7 @@ class Placement:
             (tp > 1 and pp > 1)
             or self.decode_context_parallel > 1
             or self.prefill_context_parallel > 1
+            or self.expert_parallel
         ):
             group["tensor_parallel"] = tp
             group["pipeline_parallel"] = pp
@@ -387,6 +422,9 @@ class Placement:
                 group["decode_context_parallel"] = self.decode_context_parallel
             if self.prefill_context_parallel > 1:
                 group["prefill_context_parallel"] = self.prefill_context_parallel
+            if self.expert_parallel:
+                group["expert_parallel"] = self.expert_parallel
+                group["data_parallel"] = self.data_parallel
             return {"host_id": host, "seeds": seeds, "model_group": group}
         axis = "pp" if self.pipeline_layers else "tp"
         return {"host_id": host, "seeds": seeds, f"{axis}_groups": [group]}
@@ -682,6 +720,17 @@ class Engine:
             "--tensor-parallel-size",
             "--pipeline-parallel-size",
             "--data-parallel-size",
+            "--data-parallel-size-local",
+            "--data-parallel-rank",
+            "--data-parallel-start-rank",
+            "--data-parallel-address",
+            "--data-parallel-rpc-port",
+            "--data-parallel-backend",
+            "--data-parallel-external-lb",
+            "--data-parallel-hybrid-lb",
+            "--data-parallel-multi-port-external-lb",
+            "--enable-expert-parallel",
+            "--no-enable-expert-parallel",
             "--prefill-context-parallel-size",
             "--decode-context-parallel-size",
             "--max-num-batched-tokens",
@@ -758,7 +807,32 @@ class Engine:
                     str(placement.prefill_context_parallel),
                 )
             )
-        if len(nodes) > 1:
+        if placement.expert_parallel:
+            command.append("--enable-expert-parallel")
+        if placement.data_parallel > 1:
+            replica_width = tp * pp * placement.prefill_context_parallel
+            command.extend(
+                (
+                    "--data-parallel-size",
+                    str(placement.data_parallel),
+                    "--data-parallel-size-local",
+                    str(counts[node_rank] // replica_width),
+                    "--data-parallel-address",
+                    placement.api_address,
+                    "--data-parallel-rpc-port",
+                    str(placement.rendezvous_port),
+                    "--data-parallel-backend",
+                    "mp",
+                )
+            )
+            if node_rank:
+                command.extend(
+                    (
+                        "--data-parallel-start-rank",
+                        str(sum(counts[:node_rank]) // replica_width),
+                    )
+                )
+        elif len(nodes) > 1:
             command.extend(
                 (
                     "--nnodes",

@@ -123,6 +123,21 @@ def test_plait_stage_cache_budget_is_shared_by_tp_workers(monkeypatch):
     with pytest.raises(ValueError, match="outside the Plait pipeline"):
         config.kv_cache_bytes_for_rank(4)
 
+    for data_rank in range(2):
+        model_replica = ParallelConfig(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=2,
+            data_parallel_rank=data_rank,
+            enable_expert_parallel=True,
+            distributed_executor_backend="mp",
+            kv_cache_memory_bytes_by_stage=(329, 183),
+        )
+        assert [
+            model_replica.kv_cache_bytes_for_rank(rank)
+            for rank in model_replica.local_worker_ranks
+        ] == [329, 329, 183, 183]
+
 
 def test_worker_ready_preserves_local_spawn_order():
     handles = []
