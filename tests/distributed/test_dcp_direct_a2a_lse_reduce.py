@@ -18,6 +18,21 @@ from vllm.utils.system_utils import update_environment_variables
 mp.set_start_method("spawn", force=True)
 
 
+@pytest.mark.parametrize("use_direct", [None, True, False])
+def test_plait_dcp_does_not_run_cuda_group_probes(monkeypatch, use_direct):
+    monkeypatch.setenv("VLLM_USE_PLAIT", "1")
+    topology_probe = MagicMock()
+    multicast_probe = MagicMock()
+    monkeypatch.setattr(cp_common, "in_the_same_node_as", topology_probe)
+    monkeypatch.setattr(cp_common, "_symm_mem_spans_group", multicast_probe)
+    group = MagicMock()
+
+    assert not cp_common.direct_cp_enabled(group, torch.bfloat16, use_direct)
+    assert not cp_common.direct_cp_multicast_enabled(group, torch.bfloat16, use_direct)
+    topology_probe.assert_not_called()
+    multicast_probe.assert_not_called()
+
+
 def _has_multicast_support() -> bool:
     if not torch.cuda.is_available():
         return False

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm import envs
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -63,6 +64,11 @@ def direct_cp_enabled(
     use_direct: bool | None,
     supported_dtypes: tuple[torch.dtype, ...] | None = None,
 ) -> bool:
+    # The CUDA node probe uses a collective. In a Plait group, another
+    # backend can construct its context-parallel implementation without
+    # entering this probe. Use the committed Plait communicator instead.
+    if envs.VLLM_USE_PLAIT:
+        return False
     if use_direct is not None:
         return use_direct
     return (
