@@ -3907,6 +3907,21 @@ def test_merge_mla_spec():
         kv_cache_specs[0].merge(kv_cache_specs)
 
 
+def test_mla_spec_accepts_legacy_dense_geometry_and_preserves_indexer_geometry():
+    dense = new_mla_spec()
+    legacy_dense = replace(dense)
+    object.__delattr__(legacy_dense, "indexer_n_head")
+    object.__delattr__(legacy_dense, "indexer_q_head_dim")
+    assert legacy_dense == dense
+    assert hash(legacy_dense) == hash(dense)
+    assert MLAAttentionSpec.merge([dense, legacy_dense]) == dense
+
+    indexed = replace(dense, indexer_n_head=8, indexer_q_head_dim=64)
+    assert MLAAttentionSpec.merge([indexed, indexed]) == indexed
+    with pytest.raises(AssertionError, match="indexer geometry"):
+        MLAAttentionSpec.merge([dense, indexed])
+
+
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_request_block_hasher_with_prompt_embeds(hash_fn: Callable[[Any], bytes]):
     block_size = 3

@@ -667,6 +667,9 @@ class MLAAttentionSpec(FullAttentionSpec):
     model_version: str | None = None
     cache_role: SparseCacheRole = SparseCacheRole.SPARSE
     is_index_group_leader: bool = False
+    # Optional sparse indexer geometry carried between workers and the engine.
+    indexer_n_head: int | None = None
+    indexer_q_head_dim: int | None = None
     storage_block_size: int | None = None
     """Token width used to view storage when it differs from the kernel block."""
     # Group capability enabled when any member flattens a non-causal query block
@@ -689,6 +692,9 @@ class MLAAttentionSpec(FullAttentionSpec):
         model_version_set = set(spec.model_version for spec in specs)
         cache_role_set = {spec.cache_role for spec in specs}
         index_group_leader_set = {spec.is_index_group_leader for spec in specs}
+        indexer_geometry = {
+            (spec.indexer_n_head, spec.indexer_q_head_dim) for spec in specs
+        }
         storage_block_size_set = set(spec.storage_block_size for spec in specs)
         block_stride_alignment_set = {spec.block_stride_alignment for spec in specs}
         assert (
@@ -697,13 +703,16 @@ class MLAAttentionSpec(FullAttentionSpec):
             and len(model_version_set) == 1
             and len(cache_role_set) == 1
             and len(index_group_leader_set) == 1
+            and len(indexer_geometry) == 1
             and len(storage_block_size_set) == 1
             and len(block_stride_alignment_set) == 1
         ), (
             "All attention layers in the same KV cache group must use the same "
             "quantization method, tokens per state, model version, cache role, "
-            "index-sharing role, storage block size and block stride alignment."
+            "index-sharing role, indexer geometry, storage block size and block "
+            "stride alignment."
         )
+        indexer_n_head, indexer_q_head_dim = indexer_geometry.pop()
         merged_spec = cls(
             block_size=specs[0].block_size,
             num_kv_heads=specs[0].num_kv_heads,
@@ -720,6 +729,8 @@ class MLAAttentionSpec(FullAttentionSpec):
             model_version=model_version_set.pop(),
             cache_role=cache_role_set.pop(),
             is_index_group_leader=index_group_leader_set.pop(),
+            indexer_n_head=indexer_n_head,
+            indexer_q_head_dim=indexer_q_head_dim,
             storage_block_size=storage_block_size_set.pop(),
             block_stride_alignment=block_stride_alignment_set.pop(),
             non_causal_multi_token_decode=any(
