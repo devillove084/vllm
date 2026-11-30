@@ -433,6 +433,11 @@ class CommonAttentionMetadata:
     whole request, identical on every PCP rank, so the sparse backends pad
     their KV gather to it."""
 
+    pcp_dcp_prefix_lens_cpu: torch.Tensor | None = None
+    """Maximum prefill prefix length of each PCP row across the PCP group.
+    DCP plans its collectives from these lengths, while each PCP rank
+    attends only its local prefix."""
+
     positions: torch.Tensor | None = None
     """(num_actual_tokens,) token positions.  Optional; set when the caller
     has positions available so that builders can pre-compute position-dependent
@@ -548,6 +553,7 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens_cpu_upper_bound=maybe_slice_reqs(
                 self.dcp_local_seq_lens_cpu_upper_bound
             ),
+            pcp_dcp_prefix_lens_cpu=maybe_slice_reqs(self.pcp_dcp_prefix_lens_cpu),
             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),

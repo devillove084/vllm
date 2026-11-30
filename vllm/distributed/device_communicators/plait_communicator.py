@@ -96,9 +96,14 @@ class PlaitCommunicator(DeviceCommunicatorBase):
 
         return wait
 
+    def all_gather_into_tensor(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> None:
+        self.pynccl_comm.all_gather(output, input_.contiguous())
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         shards = input_.new_empty((self.world_size, *input_.shape))
-        self.pynccl_comm.all_gather(shards, input_.contiguous())
+        self.all_gather_into_tensor(shards, input_)
         dim %= input_.dim()
         return shards.movedim(0, dim).flatten(dim, dim + 1)
 

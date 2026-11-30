@@ -1622,6 +1622,17 @@ class MLADCPManager:
         )
         assert workspace.shape[1] > 0
 
+        if envs.VLLM_USE_PLAIT:
+            from vllm.distributed.device_communicators.plait_communicator import (
+                PlaitCommunicator,
+            )
+
+            communicator = self.group.device_communicator
+            if not isinstance(communicator, PlaitCommunicator):
+                raise ValueError("MLA DCP KV gather requires the Plait communicator")
+            self._kv_gather = communicator.all_gather_into_tensor
+            return
+
         direct_workspace = get_direct_dcp_kv_gather_workspace(
             self.group,
             workspace.device,

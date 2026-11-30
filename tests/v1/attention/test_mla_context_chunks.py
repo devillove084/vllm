@@ -9,6 +9,7 @@ longer needs an empty-span masking pass).
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -33,6 +34,7 @@ def build_chunked_context(
     block_size: int = BLOCK_SIZE,
     dcp_world_size: int = 1,
     dcp_local_block_size: int = 1,
+    pcp_dcp_prefix_lens: list[int] | None = None,
 ):
     query_start_loc = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
     query_start_loc[1:] = torch.tensor(query_lens, dtype=torch.int32).cumsum(0)
@@ -48,7 +50,74 @@ def build_chunked_context(
         dcp_world_size=dcp_world_size,
         dcp_local_block_size=dcp_local_block_size,
         dcp_virtual_block_size=dcp_local_block_size * dcp_world_size,
+        pcp_dcp_prefix_lens_cpu=(
+            torch.tensor(pcp_dcp_prefix_lens, dtype=torch.int32)
+            if pcp_dcp_prefix_lens is not None
+            else None
+        ),
     )
+
+
+def test_pcp_rows_share_dcp_schedule_with_different_attention_prefixes():
+    shared = [16, 160, 64]
+    local_a = [0, 37, 64]
+    local_b = [16, 150, 0]
+    a = build_chunked_context(
+        local_a, [3, 4, 8], 128, dcp_world_size=2, pcp_dcp_prefix_lens=shared
+    )
+    b = build_chunked_context(
+        local_b, [4, 3, 8], 128, dcp_world_size=2, pcp_dcp_prefix_lens=shared
+    )
+    assert a is not None and b is not None
+    lengths_a = [0] * len(shared)
+    lengths_b = [0] * len(shared)
+    for left, right in zip(a.chunks, b.chunks, strict=True):
+        assert left.request_slice == right.request_slice
+        assert left.starts.tolist() == right.starts.tolist()
+        assert left.num_local_context_tokens == right.num_local_context_tokens > 0
+        assert (
+            left.padded_local_cu_seq_lens.tolist()
+            == right.padded_local_cu_seq_lens.tolist()
+        )
+        for chunk, lengths in ((left, lengths_a), (right, lengths_b)):
+            for idx, length in enumerate(chunk.seq_lens, chunk.request_slice.start):
+                lengths[idx] += int(length)
+            if not chunk.num_context_tokens:
+                assert chunk.empty_context_rows
+                continue
+            store = torch.arange(2 * chunk.num_local_context_tokens).unsqueeze(-1)
+            kv, _ = reorg_kvcache(
+                store,
+                store,
+                chunk.padded_local_seq_lens,
+                chunk.local_context_lens_allranks,
+                chunk.local_starts,
+                chunk.num_context_tokens,
+                chunk.max_seq_len,
+                chunk.num_local_context_tokens,
+            )
+            assert kv.shape[0] == chunk.num_context_tokens
+    assert lengths_a == local_a
+    assert lengths_b == local_b
+
+
+def test_mla_dcp_kv_gather_uses_the_plait_workspace(monkeypatch):
+    from vllm.distributed.device_communicators.plait_communicator import (
+        PlaitCommunicator,
+    )
+    from vllm.v1.attention.ops.dcp import MLADCPManager
+
+    communicator = MagicMock(spec=PlaitCommunicator)
+    manager = object.__new__(MLADCPManager)
+    manager.group = SimpleNamespace(world_size=2, device_communicator=communicator)
+    workspace = torch.empty(12, 4)
+    gathered = workspace[4:]
+    local = workspace[:4]
+
+    monkeypatch.setenv("VLLM_USE_PLAIT", "1")
+    manager.init_kv_gather(workspace, max_gathered_tokens=8)
+    manager.kv_gather(gathered, local)
+    communicator.all_gather_into_tensor.assert_called_once_with(gathered, local)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

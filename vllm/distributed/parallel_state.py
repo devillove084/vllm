@@ -2428,6 +2428,9 @@ def initialize_model_parallel(
                 get_world_group().local_rank,
                 backend,
                 group_name="ep",
+                use_device_communicator=(
+                    not envs.VLLM_USE_PLAIT or parallel_config.enable_expert_parallel
+                ),
                 use_all2all=use_all2all,
                 plait_model_group=plait_model_group
                 if parallel_config.enable_expert_parallel

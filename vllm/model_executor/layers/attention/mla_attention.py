@@ -437,8 +437,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     """
 
     supports_dense_mha_prefill: ClassVar[bool] = True
-    # Under PCP+DCP only the decode rows carry an LSE; the base forward
-    # merges a full-batch LSE, so subclasses opt in with their own forward.
+    # Sparse layers with a combined PCP/DCP forward opt in here.
     supports_pcp_dcp: ClassVar[bool] = False
 
     def __init__(
@@ -681,7 +680,18 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
                     _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
 
-        if self.use_pcp and self.impl.dcp_world_size > 1 and not self.supports_pcp_dcp:
+        dense_mrv2_pcp_dcp = (
+            envs.VLLM_USE_V2_MODEL_RUNNER
+            and not self.impl.is_sparse
+            and issubclass(
+                self.attn_backend.get_builder_cls(), MLACommonMetadataBuilder
+            )
+        )
+        if (
+            self.use_pcp
+            and self.impl.dcp_world_size > 1
+            and not (self.supports_pcp_dcp or dense_mrv2_pcp_dcp)
+        ):
             raise NotImplementedError(
                 f"{type(self).__name__} does not support PCP+DCP."
             )
@@ -1640,6 +1650,7 @@ class MLACommonPrefillMetadata:
         padded_local_token_to_seq: torch.Tensor | None = None
         num_local_context_tokens: int = 0
         local_starts: list[int] | None = None
+        empty_context_rows: tuple[slice, ...] = ()
 
         @property
         def num_requests(self) -> int:
@@ -2018,6 +2029,7 @@ def build_mla_chunked_context_metadata(
     dcp_local_block_size: int,
     dcp_virtual_block_size: int,
     dcp_manager: MLADCPManager | None = None,
+    pcp_dcp_prefix_lens_cpu: torch.Tensor | None = None,
 ) -> "MLACommonPrefillMetadata.ChunkedContextMetadata | None":
     """Build chunked-context metadata for an MLA prefill.
 
@@ -2037,6 +2049,8 @@ def build_mla_chunked_context_metadata(
         dcp_local_block_size: Per-rank interleave block size for DCP.
         dcp_virtual_block_size: ``dcp_local_block_size * dcp_world_size``.
         dcp_manager: Shared MLA DCP collective manager.
+        pcp_dcp_prefix_lens_cpu: Rank-independent prefix lengths for the
+            DCP gather when PCP ranks own different parts of the same query.
 
     Returns:
         The chunked-context metadata, or None when no prefill has any context.
@@ -2045,7 +2059,13 @@ def build_mla_chunked_context_metadata(
     # NOTE: it is recommended you read the `Chunked Prefill` section in the
     # comment at the top of the file before trying to understand this code.
     context_lens = context_lens_cpu.tolist()
-    if max(context_lens, default=0) <= 0:
+    gather_lens = context_lens
+    if pcp_dcp_prefix_lens_cpu is not None:
+        assert dcp_world_size > 1
+        gather_lens = pcp_dcp_prefix_lens_cpu.tolist()
+        assert len(gather_lens) == len(context_lens)
+        assert all(local <= shared for local, shared in zip(context_lens, gather_lens))
+    if max(gather_lens, default=0) <= 0:
         return None
 
     # The `gather_and_maybe_dequant_cache` kernel cannot handle chunk starts
@@ -2075,7 +2095,7 @@ def build_mla_chunked_context_metadata(
     )
 
     plans = plan_mla_context_chunks(
-        context_lens,
+        gather_lens,
         row_budget,
         max_context_chunk,
         chunk_alignment,
@@ -2109,23 +2129,35 @@ def build_mla_chunked_context_metadata(
     padded_local_token_to_seq_parts: list[np.ndarray] = []
     local_starts_per_chunk: list[list[int]] = []
     local_seq_lens_per_chunk: list[list[int]] = []
+    attention_lens_per_chunk: list[list[int]] = []
     layouts: list[tuple[slice, slice, slice, slice]] = []
 
     request_offset = boundary_offset = token_offset = local_token_offset = 0
     for plan in plans:
         num_requests = len(plan.seq_lens)
-        num_tokens = sum(plan.seq_lens)
+        attention_lens = list(plan.seq_lens)
+        if pcp_dcp_prefix_lens_cpu is not None:
+            attention_lens = [
+                min(length, max(0, context_lens[request] - start))
+                for request, start, length in zip(
+                    range(plan.request_start, plan.request_end),
+                    plan.starts,
+                    plan.seq_lens,
+                )
+            ]
+        attention_lens_per_chunk.append(attention_lens)
+        num_tokens = sum(attention_lens)
         num_local_tokens = num_tokens
 
-        seq_lens_flat.extend(plan.seq_lens)
-        cu_seq_lens_flat.extend(itertools.accumulate(plan.seq_lens, initial=0))
+        seq_lens_flat.extend(attention_lens)
+        cu_seq_lens_flat.extend(itertools.accumulate(attention_lens, initial=0))
         query_base = query_start_loc[plan.request_start]
         cu_seqlens_q_flat.extend(
             query_start_loc[request] - query_base
             for request in range(plan.request_start, plan.request_end + 1)
         )
         token_to_seq_parts.append(
-            np.repeat(np.arange(num_requests, dtype=np.int32), plan.seq_lens)
+            np.repeat(np.arange(num_requests, dtype=np.int32), attention_lens)
         )
 
         if use_dcp:
@@ -2192,6 +2224,7 @@ def build_mla_chunked_context_metadata(
 
     chunks: list[MLACommonPrefillMetadata.ContextChunk] = []
     for index, (plan, layout) in enumerate(zip(plans, layouts)):
+        attention_lens = attention_lens_per_chunk[index]
         request_slice, boundary_slice, token_slice, local_token_slice = layout
         query_lens = [
             query_start_loc[request + 1] - query_start_loc[request]
@@ -2210,11 +2243,11 @@ def build_mla_chunked_context_metadata(
             max_query_len=max(query_lens),
             cu_seq_lens=cu_seq_lens[boundary_slice],
             starts=starts[request_slice],
-            max_seq_len=max(plan.seq_lens),
+            max_seq_len=max(attention_lens),
             seq_lens=seq_lens_cpu[request_slice],
             token_to_seq=token_to_seq[token_slice],
             all_rows_active=all(length > 0 for length in query_lens)
-            and all(length > 0 for length in plan.seq_lens),
+            and all(length > 0 for length in attention_lens),
             num_local_context_tokens=local_token_slice.stop - local_token_slice.start,
         )
         if use_dcp:
@@ -2228,6 +2261,18 @@ def build_mla_chunked_context_metadata(
                 local_token_slice
             ]
             chunk.local_starts = local_starts_per_chunk[index]
+            if pcp_dcp_prefix_lens_cpu is not None:
+                query_base = query_start_loc[plan.request_start]
+                chunk.empty_context_rows = tuple(
+                    slice(
+                        query_start_loc[request] - query_base,
+                        query_start_loc[request + 1] - query_base,
+                    )
+                    for request, length in enumerate(
+                        attention_lens, start=plan.request_start
+                    )
+                    if length == 0
+                )
         chunks.append(chunk)
 
     return MLACommonPrefillMetadata.ChunkedContextMetadata(
@@ -2608,6 +2653,11 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 dcp_local_block_size=self.dcp_local_block_size,
                 dcp_virtual_block_size=self.dcp_virtual_block_size,
                 dcp_manager=self.dcp_manager,
+                pcp_dcp_prefix_lens_cpu=(
+                    common_attn_metadata.pcp_dcp_prefix_lens_cpu[reqs_start:num_reqs]
+                    if common_attn_metadata.pcp_dcp_prefix_lens_cpu is not None
+                    else None
+                ),
             )
 
             prefill_metadata = MLACommonPrefillMetadata(
@@ -3101,6 +3151,10 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             cur_allgather_kvcache = cur_allgather_workspace[: toks * dcp_world_size]
             dcp_manager = cast(MLADCPManager, chunked_context.dcp_manager)
             dcp_manager.kv_gather(cur_allgather_kvcache, local_gathered_kvcache)
+            if chunk.num_context_tokens == 0:
+                # Peers may need this gather even when all local queries
+                # have empty prefixes in the chunk.
+                continue
             assert (
                 cur_allgather_kvcache.shape[-1]
                 == self.kv_lora_rank + self.qk_rope_head_dim
@@ -3139,6 +3193,9 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     v=v,
                 )
             )
+            for empty in chunk.empty_context_rows:
+                attn_output[empty].zero_()
+                attn_softmax_lse[:, empty].fill_(float("-inf"))
 
             if output is None:
                 if (
@@ -3224,6 +3281,9 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     q, kv_c_and_k_pe_cache, attn_metadata, k_scale
                 )
 
+            if context_output is None:
+                output.copy_(suffix_output[..., : self.v_head_dim].flatten(-2))
+                return
             context_output = context_output[..., : self.v_head_dim]
             suffix_output = suffix_output[..., : self.v_head_dim]
 

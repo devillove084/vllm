@@ -163,10 +163,14 @@ class PCPManager:
                 )
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
-        if parallel_config.decode_context_parallel_size > 1 and not is_sparse_mla:
-            # Dense MLA prefill sizes its DCP KV gather from each rank's own
-            # chunk rows, so the ranks' collectives diverge (#53573).
-            raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
+        if (
+            parallel_config.decode_context_parallel_size > 1
+            and not is_sparse_mla
+            and (cudagraph_mode != CUDAGraphMode.NONE or speculative_config is not None)
+        ):
+            raise NotImplementedError(
+                "Dense MLA PCP + DCP requires eager execution without speculation."
+            )
         if (
             is_sparse_mla
             and parallel_config.decode_context_parallel_size == 1
@@ -601,6 +605,7 @@ class PCPManager:
             local_start_pos_np + local_num_scheduled_tokens
         )
         dcp_local_seq_lens_cpu_upper_bound = None
+        pcp_dcp_prefix_lens_cpu = None
         if self.dcp_world_size > 1:
             # The largest DCP shard of each row's whole request, identical on
             # every PCP rank: the sparse backends pad their KV gather to it.
@@ -619,6 +624,23 @@ class PCPManager:
             dcp_local_seq_lens_cpu_upper_bound[:num_local_reqs].copy_(
                 real_dcp_local_seq_lens_cpu_upper_bound
             )
+            if local_has_prefill:
+                # DCP either spans a PCP column or the full TP x PCP group.
+                # Short prefills are replicated, so each PCP rank has the
+                # same virtual request rows. Their query offsets can differ.
+                prefix_lens = np.zeros(num_reqs_after_padding, dtype=np.int32)
+                for segments in segments_by_rank:
+                    assert len(segments) == num_local_reqs
+                    for row, segment in enumerate(segments):
+                        req = segment.global_batch_req_idx
+                        assert req == local_to_global_batch_req_idx_np[row]
+                        start = (
+                            num_computed_tokens[req]
+                            + segment.global_batch_slice.start
+                            - global_batch.query_start_loc_np[req]
+                        )
+                        prefix_lens[row] = max(prefix_lens[row], start)
+                pcp_dcp_prefix_lens_cpu = torch.from_numpy(prefix_lens)
 
         self._local_batch = replace(
             input_batch,
@@ -642,6 +664,7 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+            pcp_dcp_prefix_lens_cpu=pcp_dcp_prefix_lens_cpu,
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
