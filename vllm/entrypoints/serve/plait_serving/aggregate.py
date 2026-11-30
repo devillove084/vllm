@@ -40,6 +40,8 @@ from .replay import (
     sse,
 )
 
+DIRECTORY_ERRORS = (ControlError, ValueError, KeyError, TypeError, AttributeError)
+
 
 class ActiveGroupDirectory:
     observation = "observe_group"
@@ -50,40 +52,43 @@ class ActiveGroupDirectory:
         self.group = list(group)
         self.control = control
         self.lock = threading.Lock()
+        self.refresh_lock = threading.Lock()
         self.epoch = 0
         self.current: Endpoint | None = None
         self.closed = False
         self.until = 0.0
 
-    def refresh(self) -> None:
-        sent = time.monotonic()
-        result = self.control.request(
-            {
-                "request": self.observation,
-                "group": self.group,
-                "id": self.control.next_operation_id(),
-            }
-        )["result"]
-        if result.get("Err") == {"NoActiveGroup": self.group}:
+    def refresh(self) -> Endpoint | None:
+        with self.refresh_lock:
+            sent = time.monotonic()
+            result = self.control.request(
+                {
+                    "request": self.observation,
+                    "group": self.group,
+                    "id": self.control.next_operation_id(),
+                }
+            )["result"]
+            if result.get("Err") == {"NoActiveGroup": self.group}:
+                with self.lock:
+                    self.current = None
+                    self.closed = True
+                return None
+
+            view = result["Ok"]
+            version = view["version"]
+            epoch = version["epoch"]
+            if version["group"] != self.group or type(epoch) is not int or epoch < 1:
+                raise ValueError("control returned a different group")
+            endpoint, closed = self.resolve(view, epoch)
+
             with self.lock:
-                self.current = None
-                self.closed = True
-            return
-
-        view = result["Ok"]
-        version = view["version"]
-        epoch = version["epoch"]
-        if version["group"] != self.group or type(epoch) is not int or epoch < 1:
-            raise ValueError("control returned a different group")
-        endpoint, closed = self.resolve(view, epoch)
-
-        with self.lock:
-            if epoch < self.epoch or (epoch == self.epoch and self.closed):
-                return
-            self.epoch = epoch
-            self.current = endpoint
-            self.closed = closed
-            self.until = sent + DIRECTORY_READ_TTL
+                if epoch < self.epoch or (epoch == self.epoch and self.closed):
+                    return None
+                self.epoch = epoch
+                self.current = endpoint
+                self.closed = closed
+                self.until = sent + DIRECTORY_READ_TTL
+                return endpoint if time.monotonic() < self.until else None
 
     def endpoint_at(self, url: str, epoch: int) -> Endpoint:
         return Endpoint.parse(
@@ -109,16 +114,18 @@ class ActiveGroupDirectory:
         with self.lock:
             return self.current if time.monotonic() < self.until else None
 
+    def admission_endpoint(self) -> Endpoint | None:
+        return self.endpoint()
+
     def watch(self, stop: threading.Event) -> None:
         try:
             while not stop.is_set():
-                with contextlib.suppress(
-                    ControlError, ValueError, KeyError, TypeError, AttributeError
-                ):
+                with contextlib.suppress(*DIRECTORY_ERRORS):
                     self.refresh()
                 stop.wait(DIRECTORY_POLL_SECONDS)
         finally:
-            self.control.close()
+            with self.refresh_lock:
+                self.control.close()
 
 
 class NativeGroupDirectory(ActiveGroupDirectory):
@@ -130,6 +137,13 @@ class NativeGroupDirectory(ActiveGroupDirectory):
     ) -> None:
         super().__init__(model, group, control)
         self.routes = routes
+
+    def admission_endpoint(self) -> Endpoint | None:
+        # Activation can commit before the old engine sees its drain marker.
+        # An ordered observation selects the epoch for this forwarding attempt.
+        with contextlib.suppress(*DIRECTORY_ERRORS):
+            return self.refresh()
+        return None
 
     def resolve(self, view: dict, epoch: int) -> tuple[Endpoint | None, bool]:
         if view["phase"] != "Active":
@@ -210,8 +224,11 @@ def server(
 
             deadline = time.monotonic() + timeout
             request_id = uuid.uuid4().hex
-            while (budget := deadline - time.monotonic()) > 0:
-                endpoint = directory.endpoint()
+            while time.monotonic() < deadline:
+                endpoint = directory.admission_endpoint()
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    break
                 if endpoint is not None and (
                     replay is None or endpoint.epoch > replay.failed_epoch
                 ):

@@ -1598,7 +1598,7 @@ class HandoffTest(unittest.TestCase):
         old_gate.close()
         directory = SimpleNamespace(
             model="test",
-            endpoint=Mock(
+            admission_endpoint=Mock(
                 side_effect=[
                     Endpoint("127.0.0.1", old_port, DECODE, "aggregated"),
                     Endpoint("127.0.0.1", new_port, SPARE, "aggregated"),
@@ -1611,6 +1611,60 @@ class HandoffTest(unittest.TestCase):
             (status, headers[VERSION_HEADER], json.loads(body)),
             (200, SPARE, {"ok": True}),
         )
+
+    def test_native_ingress_uses_committed_epoch_while_old_engine_is_open(self):
+        group = bytes.fromhex("0a" * 16)
+        versions = [f"{group.hex()}@{epoch}" for epoch in (1, 2)]
+
+        def active(epoch):
+            return {
+                "result": {
+                    "Ok": {
+                        "version": {"group": list(group), "epoch": epoch},
+                        "phase": "Active",
+                    }
+                }
+            }
+
+        for unavailable in (False, True):
+            with self.subTest(first_observation_unavailable=unavailable):
+                old_engine = Mock(return_value=("application/json", b'{"old":true}'))
+                old_port, _ = self.group("aggregated", versions[0], old_engine)
+                new_port, _ = self.group(
+                    "aggregated",
+                    versions[1],
+                    lambda _: ("application/json", b'{"new":true}'),
+                )
+                folder = self.runtime.enter_context(tempfile.TemporaryDirectory())
+                routes = Path(folder) / "routes.json"
+                routes.write_text(
+                    json.dumps(
+                        {
+                            "1": f"http://127.0.0.1:{old_port}",
+                            "2": f"http://127.0.0.1:{new_port}",
+                        }
+                    )
+                )
+                control = Mock()
+                control.request.return_value = active(1)
+                directory = aggregate.NativeGroupDirectory(
+                    "test", group, control, routes
+                )
+                directory.refresh()
+                self.assertEqual(directory.endpoint().version, versions[0])
+                control.request.side_effect = [
+                    *([ControlError("control unavailable")] if unavailable else []),
+                    active(2),
+                ]
+                ingress = self.start(aggregate.server("127.0.0.1", 0, directory, 2))
+                status, headers, body = self.request(
+                    ingress, COMPLETIONS, {"model": "test"}
+                )
+                self.assertEqual(
+                    (status, headers[VERSION_HEADER], json.loads(body)),
+                    (200, versions[1], {"new": True}),
+                )
+                old_engine.assert_not_called()
 
     def native_switch_directory(self, old_port, new_port):
         folder = self.runtime.enter_context(tempfile.TemporaryDirectory())
@@ -1747,7 +1801,7 @@ class HandoffTest(unittest.TestCase):
         old_port = self.start(ThreadingHTTPServer(("127.0.0.1", 0), Dropped))
         directory = SimpleNamespace(
             model="test",
-            endpoint=Mock(
+            admission_endpoint=Mock(
                 side_effect=[
                     Endpoint("127.0.0.1", old_port, DECODE, "aggregated"),
                     Endpoint("127.0.0.1", new_port, SPARE, "aggregated"),
@@ -1758,7 +1812,7 @@ class HandoffTest(unittest.TestCase):
         status, _, _ = self.request(ingress, COMPLETIONS, {"model": "test"})
         self.assertEqual(status, 502)
         self.assertTrue(received.is_set())
-        directory.endpoint.assert_called_once()
+        directory.admission_endpoint.assert_called_once()
 
     def test_native_ingress_recovers_only_a_checked_greedy_prefix(self):
         for recovery in (RECOVERY_MODE, RESUME_PREFIX_MODE):
@@ -1770,7 +1824,7 @@ class HandoffTest(unittest.TestCase):
         group = bytes.fromhex("0a" * 16)
         versions = [f"{group.hex()}@{epoch}" for epoch in (1, 2)]
         control = Mock()
-        control.request.side_effect = [
+        active = [
             {
                 "result": {
                     "Ok": {
@@ -1781,6 +1835,7 @@ class HandoffTest(unittest.TestCase):
             }
             for epoch in (1, 2)
         ]
+        control.request.return_value = active[0]
         with tempfile.TemporaryDirectory() as folder:
             binding = Path(folder) / "routes.json"
             directory = aggregate.NativeGroupDirectory("test", group, control, binding)
@@ -1800,7 +1855,7 @@ class HandoffTest(unittest.TestCase):
 
             def old_engine(body):
                 self.assertTrue(body["return_token_ids"])
-                directory.refresh()
+                control.request.return_value = active[1]
                 return "text/event-stream", chunk("first", "a", [8], [4])
 
             def new_engine(body):
@@ -1825,7 +1880,6 @@ class HandoffTest(unittest.TestCase):
                     }
                 )
             )
-            directory.refresh()
             ingress = self.start(aggregate.server("127.0.0.1", 0, directory, 2))
             payload = {
                 "model": "test",

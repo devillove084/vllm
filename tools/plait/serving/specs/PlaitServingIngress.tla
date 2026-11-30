@@ -15,8 +15,8 @@ Init ==
     /\ active = 1 /\ route = 1 /\ oldOpen = TRUE
     /\ origins = [e \in Epochs |-> IF NativeRoutes /\ e = 2 THEN 0 ELSE e]
     /\ requests = [r \in Requests |->
-        [phase |-> "Pending", target |-> 0, upstream |-> 0, admissions |-> 0,
-         admittedOn |-> 0, outputOn |-> {}, chunks |-> 0]]
+        [phase |-> "Pending", target |-> 0, observedActive |-> 0, upstream |-> 0,
+         admissions |-> 0, admittedOn |-> 0, outputOn |-> {}, chunks |-> 0]]
 
 Activate ==
     /\ active = 1 /\ active' = 2
@@ -40,11 +40,14 @@ CloseOld ==
     /\ UNCHANGED <<active, route, origins, requests>>
 
 Connect(r) ==
-    /\ requests[r].phase = "Pending"
-    /\ origins[route] # 0
-    /\ requests' = [requests EXCEPT ![r].phase = "Connecting", ![r].target = route,
-        ![r].upstream = origins[route]]
-    /\ UNCHANGED <<active, route, oldOpen, origins>>
+    \* Native admission observes the committed head before selecting its origin.
+    LET selected == IF NativeRoutes THEN active ELSE route IN
+        /\ requests[r].phase = "Pending"
+        /\ origins[selected] # 0
+        /\ requests' = [requests EXCEPT ![r].phase = "Connecting",
+            ![r].target = selected, ![r].observedActive = active,
+            ![r].upstream = origins[selected]]
+        /\ UNCHANGED <<active, route, oldOpen, origins>>
 
 Send(r) ==
     /\ requests[r].phase = "Connecting"
@@ -55,7 +58,7 @@ Retry(r) ==
     /\ (requests[r].phase = "Connecting"
         \/ (requests[r].phase = "Sent" /\ ~CanAdmit(r)))
     /\ requests' = [requests EXCEPT ![r].phase = "Pending", ![r].target = 0,
-        ![r].upstream = 0]
+        ![r].observedActive = 0, ![r].upstream = 0]
     /\ UNCHANGED <<active, route, oldOpen, origins>>
 
 Admit(r) ==
@@ -87,6 +90,8 @@ SingleAdmission == \A r \in Requests : requests[r].admissions <= 1
 VersionBound == \A r \in Requests :
     requests[r].admittedOn # 0 => requests[r].admittedOn = requests[r].target
 PinnedOutput == \A r \in Requests : requests[r].outputOn \subseteq {requests[r].admittedOn}
+NativeSelectionUsesActive == NativeRoutes => \A r \in Requests :
+    requests[r].target = requests[r].observedActive
 NoRouteRegression == [][route' >= route]_vars
 OldStreamCanFinish == \A r \in Requests :
     active = 2 /\ ~oldOpen /\ requests[r].phase = "Streaming" /\ requests[r].admittedOn = 1
