@@ -80,6 +80,53 @@ class TestPlaitGraphCapture(unittest.TestCase):
                 self.assertEqual(postprocess, [])
                 group._plait_pipeline.recv_into.assert_called_with(actual, 0)
 
+    def test_pipeline_can_prepare_after_metadata_and_before_activations(self):
+        group = object.__new__(parallel_state.GroupCoordinator)
+        group.world_size = 2
+        group.rank_in_group = 1
+        group.use_cpu_custom_send_recv = False
+        group.device_group = None
+        group.cpu_group = None
+        pipeline = Mock(device=torch.device("meta"), peer_metadata_limit=65536)
+        group._plait_pipeline = pipeline
+        shape = torch.Size([3, 8])
+        metadata = parallel_state.TensorMetadata("cuda", torch.bfloat16, shape)
+        pipeline.recv_peer_metadata.return_value = pickle.dumps([("hidden", metadata)])
+        target = torch.empty(shape, dtype=metadata.dtype, device=pipeline.device)
+        group.bind_plait_graph_inputs({"hidden": target})
+
+        with patch.object(torch.distributed, "is_initialized", return_value=True):
+            result, handles, postprocess = group.irecv_tensor_dict()
+        pipeline.recv_peer_metadata.assert_called_once_with(0)
+        pipeline.recv_into.assert_not_called()
+        self.assertEqual(result, {})
+        self.assertEqual(handles, [])
+        self.assertEqual(len(postprocess), 1)
+        postprocess[0]()
+        assert result is not None
+        self.assertIs(result["hidden"]._base, target)
+        pipeline.recv_into.assert_called_once_with(result["hidden"], 0)
+        with self.assertRaisesRegex(RuntimeError, "already started"):
+            postprocess[0]()
+
+        with patch.object(torch.distributed, "is_initialized", return_value=True):
+            result, _, postprocess = group.irecv_tensor_dict()
+        group.bind_plait_graph_inputs({"hidden": target})
+        with self.assertRaisesRegex(RuntimeError, "binding has changed"):
+            postprocess[0]()
+        self.assertEqual(result, {})
+        self.assertEqual(pipeline.recv_into.call_count, 1)
+
+        with patch.object(torch.distributed, "is_initialized", return_value=True):
+            result, _, postprocess = group.irecv_tensor_dict()
+        pipeline.recv_into.side_effect = OSError("activation read failed")
+        with self.assertRaisesRegex(OSError, "activation read failed"):
+            postprocess[0]()
+        with self.assertRaisesRegex(RuntimeError, "already started"):
+            postprocess[0]()
+        self.assertEqual(result, {})
+        self.assertEqual(pipeline.recv_into.call_count, 2)
+
     def test_stage_local_graph_eligibility(self):
         parallel = SimpleNamespace(
             pipeline_parallel_size=2,

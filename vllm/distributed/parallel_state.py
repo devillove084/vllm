@@ -1357,6 +1357,60 @@ class GroupCoordinator:
             )
             return sync_tensor_dict, [], []
 
+        metadata = self._recv_pipeline_metadata(src)
+        pipeline = self._plait_pipeline
+        graph_inputs = self._plait_graph_inputs
+        if (
+            pipeline is not None
+            and pipeline.peer_metadata_limit
+            and graph_inputs is not None
+            and self.world_size == 2
+            and self.rank_in_group == 1
+            and src == 0
+            and (all_gather_group is None or all_gather_group.world_size == 1)
+            and not any(
+                isinstance(value, TensorMetadata) and value.device == "cpu"
+                for _, value in metadata
+            )
+        ):
+            tensors: dict[str, Any] = {}
+            started = False
+
+            def receive() -> None:
+                nonlocal started
+                if started:
+                    raise RuntimeError("Pipeline receive has already started")
+                started = True
+                if (
+                    self._plait_pipeline is not pipeline
+                    or self._plait_graph_inputs is not graph_inputs
+                ):
+                    raise RuntimeError("Pipeline graph input binding has changed")
+                result, handles, postprocess = self._irecv_tensor_dict_payloads(
+                    metadata, src, all_gather_group, all_gather_tensors
+                )
+                for handle in handles:
+                    handle.wait()
+                for callback in postprocess:
+                    callback()
+                tensors.update(result)
+
+            # The producer can send while the runner prepares independent
+            # inputs. First tensor access posts the receive on the same stream
+            # that guards reuse of the graph's input buffers.
+            return tensors, [], [receive]
+
+        return self._irecv_tensor_dict_payloads(
+            metadata, src, all_gather_group, all_gather_tensors
+        )
+
+    def _irecv_tensor_dict_payloads(
+        self,
+        metadata: list[tuple[str, Any]],
+        src: int,
+        all_gather_group: "GroupCoordinator | None",
+        all_gather_tensors: dict[str, bool] | None,
+    ) -> tuple[dict[str, Any], list[Handle], list[Callable[[], None]]]:
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
         all_gather_rank = (
             0 if all_gather_group is None else all_gather_group.rank_in_group
@@ -1365,12 +1419,11 @@ class GroupCoordinator:
         group = self.device_group
         metadata_group = self.cpu_group
 
-        recv_metadata_list = self._recv_pipeline_metadata(src)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []
 
-        for key, value in recv_metadata_list:
+        for key, value in metadata:
             if isinstance(value, TensorMetadata):
                 device = value.device
                 full_tensor = None
