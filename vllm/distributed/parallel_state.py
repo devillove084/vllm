@@ -65,6 +65,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.distributed.device_communicators.plait_communicator import (
         PlaitCommunicator,
     )
@@ -1762,9 +1763,16 @@ def graph_capture(device: torch.device):
     from other kernels possibly launched on background in the default stream.
     """
     context = GraphCaptureContext(torch.cuda.Stream(device=device))
+    pp_group = get_pp_group()
+    # Plait exchanges pipeline tensors at the worker boundary.
+    pp_capture = (
+        pp_group.graph_capture(context)
+        if pp_group._plait_pipeline is None
+        else nullcontext()
+    )
     with (
         get_tp_group().graph_capture(context),
-        get_pp_group().graph_capture(context),
+        pp_capture,
         get_dp_group().graph_capture(context),
     ):
         yield context
@@ -1878,6 +1886,28 @@ def _init_elastic_ep_world(
     _WORLD = world
 
 
+def uses_stage_local_plait_graphs(config: "VllmConfig") -> bool:
+    """Whether decoding can capture each stage with Plait P2P at its boundary."""
+    if not envs.VLLM_USE_PLAIT or config.model_config is None:
+        return False
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    parallel = config.parallel_config
+    return (
+        not config.model_config.enforce_eager
+        and config.use_v2_model_runner
+        and config.speculative_config is None
+        and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and parallel.pipeline_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+        and parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.enable_expert_parallel
+    )
+
+
 def init_distributed_environment(
     world_size: int = -1,
     rank: int = -1,
@@ -1909,8 +1939,13 @@ def init_distributed_environment(
             config is not None
             and config.model_config is not None
             and not config.model_config.enforce_eager
+            and not uses_stage_local_plait_graphs(config)
         ):
-            raise ValueError("Plait host-staged collectives require --enforce-eager")
+            raise ValueError(
+                "Plait graph capture requires stage-local FULL_DECODE_ONLY "
+                "with Model Runner V2 and a PP-only layout. Use --enforce-eager "
+                "for other layouts."
+            )
         backend = "gloo"
         if (
             torch.distributed.is_initialized()

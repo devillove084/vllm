@@ -37,7 +37,11 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
-from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
+from vllm.distributed.parallel_state import (
+    get_dcp_group,
+    get_pp_group,
+    uses_stage_local_plait_graphs,
+)
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -221,6 +225,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Pipeline parallelism.
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        self.use_stage_local_plait_graphs = uses_stage_local_plait_graphs(vllm_config)
         self.is_first_pp_rank = get_pp_group().is_first_rank
         self.is_last_pp_rank = get_pp_group().is_last_rank
 
@@ -1946,12 +1951,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
-            new_tensors = {
-                k: v[:n]
-                if dummy_run
-                else v[:n].copy_(intermediate_tensors.tensors[k][:n])
-                for k, v in self.intermediate_tensors.tensors.items()
-            }
+            input_rows = (
+                input_batch.num_tokens if self.use_stage_local_plait_graphs else n
+            )
+            received = None if dummy_run else intermediate_tensors.tensors
+            new_tensors = {}
+            for name, buffer in self.intermediate_tensors.tensors.items():
+                if received is not None:
+                    source = received[name]
+                    if (
+                        self.use_stage_local_plait_graphs
+                        and source.size(0) < input_rows
+                    ):
+                        raise ValueError(
+                            f"Pipeline tensor {name} has {source.size(0)} rows "
+                            f"for {input_rows} scheduled tokens"
+                        )
+                    buffer[:input_rows].copy_(source[:input_rows])
+                    if input_rows < n:
+                        buffer[input_rows:n].zero_()
+                new_tensors[name] = buffer[:n]
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 
@@ -2057,9 +2076,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Non-last PP rank: return IntermediateTensors for sending.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
-            return self.pp_handler.relay_aux_hidden_states(
+            relayed = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
+            if self.use_stage_local_plait_graphs:
+                return relayed[: input_batch.num_tokens]
+            return relayed
         return None
 
     @torch.inference_mode()

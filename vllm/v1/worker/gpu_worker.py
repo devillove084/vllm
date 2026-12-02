@@ -50,6 +50,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
     resume_device_comms,
     suspend_device_comms,
+    uses_stage_local_plait_graphs,
 )
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -870,12 +871,15 @@ class Worker(WorkerBase):
         # cuda graph capture.
         kernel_warmup(self)
 
-        if self.use_v2_model_runner:  # noqa: SIM102
-            if self.vllm_config.kernel_config.enable_jit_warmup:
-                # A workspace resize after capture frees what the graphs point at.
-                warmup_kernels(
-                    self.model_runner, self.execute_model, self.sample_tokens
-                )
+        # The cross-stage JIT warmup uses coordinated PP traffic. Stage-local
+        # Plait graphs use each worker's own capture warmup.
+        if (
+            self.use_v2_model_runner
+            and self.vllm_config.kernel_config.enable_jit_warmup
+            and not uses_stage_local_plait_graphs(self.vllm_config)
+        ):
+            # A workspace resize after capture frees what the graphs point at.
+            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
