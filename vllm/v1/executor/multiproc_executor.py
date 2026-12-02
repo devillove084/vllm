@@ -20,7 +20,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
 from threading import Thread
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import cloudpickle
 import torch
@@ -72,6 +72,11 @@ from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import WorkerWrapperBase
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.plait_communicator import (
+        PlaitCommunicator,
+    )
 
 logger = init_logger(__name__)
 
@@ -1013,17 +1018,25 @@ class WorkerProc:
         SUCCESS = auto()
         FAILURE = auto()
 
-    def enqueue_output(self, output: Any):
+    def enqueue_output(
+        self, output: Any, plait_comms: Sequence["PlaitCommunicator"] = ()
+    ):
         """Prepares output from the worker and enqueues it to the
         worker_response_mq. If the output is an Exception, it is
         converted to a FAILURE response.
         """
-        if isinstance(output, AsyncModelRunnerOutput):
-            try:
+        try:
+            if isinstance(output, AsyncModelRunnerOutput):
                 output = output.get_output()
-            except Exception as e:
-                logger.exception("Error getting async model runner output")
-                output = e
+            if not isinstance(output, Exception) and any(
+                comm.failed for comm in plait_comms
+            ):
+                output = RuntimeError(
+                    "Plait communicator failed before output delivery"
+                )
+        except Exception as e:
+            logger.exception("Error preparing worker output")
+            output = e
 
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
@@ -1032,15 +1045,17 @@ class WorkerProc:
         if (response_mq := self.worker_response_mq) is not None:
             response_mq.enqueue(result)
 
-    def handle_output(self, output: Any):
+    def handle_output(
+        self, output: Any, plait_comms: Sequence["PlaitCommunicator"] = ()
+    ):
         """Handles output from the worker. If async scheduling is enabled,
         it is passed to the async_output_busy_loop thread. Otherwise, it is
         enqueued directly to the worker_response_mq.
         """
         if self.use_async_scheduling:
-            self.async_output_queue.put(output)
+            self.async_output_queue.put((output, plait_comms))
         else:
-            self.enqueue_output(output)
+            self.enqueue_output(output, plait_comms)
 
     def async_output_busy_loop(self):
         """Entrypoint for the thread which handles outputs asynchronously."""
@@ -1056,8 +1071,8 @@ class WorkerProc:
             current_platform.set_device(self.worker.device)
 
         while True:
-            output = self.async_output_queue.get()
-            self.enqueue_output(output)
+            output, plait_comms = self.async_output_queue.get()
+            self.enqueue_output(output, plait_comms)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
@@ -1097,7 +1112,7 @@ class WorkerProc:
             output = func(*args, **kwargs)
 
             if output_rank is None or self.rank == output_rank:
-                self.handle_output(output)
+                self.handle_output(output, plait_comms)
         except Exception as e:
             # Notes have been introduced in python 3.11
             if hasattr(e, "add_note"):
