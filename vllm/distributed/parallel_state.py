@@ -457,6 +457,7 @@ class GroupCoordinator:
     # device communicator (if use_device_communicator=True)
     device_communicator: DeviceCommunicatorBase | None
     _plait_pipeline: "PlaitCommunicator | None" = None
+    _plait_graph_inputs: dict[str, torch.Tensor] | None = None
     mq_broadcaster: Any | None  # shared memory broadcaster
 
     def __init__(
@@ -1307,6 +1308,10 @@ class GroupCoordinator:
             fn()
         return tensor_dict
 
+    def bind_plait_graph_inputs(self, buffers: dict[str, torch.Tensor]) -> None:
+        """Register the persistent PP input storage of the local model runner."""
+        self._plait_graph_inputs = buffers
+
     def irecv_tensor_dict(
         self,
         src: int | None = None,
@@ -1349,10 +1354,26 @@ class GroupCoordinator:
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
                 device = value.device
+                full_tensor = None
                 if self._plait_pipeline is not None and device != "cpu":
                     # The sending stage can run on another device backend.
                     device = self._plait_pipeline.device
-                full_tensor = torch.empty(value.size, dtype=value.dtype, device=device)
+                    if self._plait_graph_inputs is not None and all_gather_size == 1:
+                        target = self._plait_graph_inputs.get(key)
+                        if (
+                            target is not None
+                            and target.device == device
+                            and target.dtype == value.dtype
+                            and target.ndim == len(value.size)
+                            and target.ndim > 0
+                        ):
+                            target = target[: value.size[0]]
+                            if target.shape == value.size and target.is_contiguous():
+                                full_tensor = target
+                if full_tensor is None:
+                    full_tensor = torch.empty(
+                        value.size, dtype=value.dtype, device=device
+                    )
                 if full_tensor.numel() == 0:
                     tensor_dict[key] = full_tensor
                     continue
@@ -1419,6 +1440,7 @@ class GroupCoordinator:
         return self.device_communicator.recv(size, dtype, src)
 
     def destroy(self):
+        self._plait_graph_inputs = None
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.

@@ -538,13 +538,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not self.is_first_pp_rank:
             # For non-first PP ranks, create intermediate tensors sized
             # for the max capture size so they can be sliced per batch.
-            # Save as persistent member so runtime can copy received data
-            # into the same addresses that the CUDA graphs captured.
+            # Keep the addresses stable across graph capture and replay.
             self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
                 batch_size=self.max_num_tokens,
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
+            if self.use_stage_local_plait_graphs:
+                # Plait's blocking receive orders writes after the previous
+                # iteration on the model stream, including when inputs alias.
+                get_pp_group().bind_plait_graph_inputs(
+                    self.intermediate_tensors.tensors
+                )
 
         get_offloader().post_init()
 
@@ -1967,7 +1972,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             f"Pipeline tensor {name} has {source.size(0)} rows "
                             f"for {input_rows} scheduled tokens"
                         )
-                    buffer[:input_rows].copy_(source[:input_rows])
+                    if (
+                        not self.use_stage_local_plait_graphs
+                        or source.data_ptr() != buffer.data_ptr()
+                        or source.stride() != buffer.stride()
+                    ):
+                        buffer[:input_rows].copy_(source[:input_rows])
                     if input_rows < n:
                         buffer[input_rows:n].zero_()
                 new_tensors[name] = buffer[:n]

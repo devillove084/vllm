@@ -13,6 +13,44 @@ from vllm.distributed import parallel_state
 
 
 class TestPlaitGraphCapture(unittest.TestCase):
+    def test_pipeline_receive_uses_compatible_input_binding(self):
+        group = object.__new__(parallel_state.GroupCoordinator)
+        group.world_size = 2
+        group.rank_in_group = 1
+        group.use_cpu_custom_send_recv = False
+        group.device_group = None
+        group.cpu_group = None
+        group._plait_pipeline = Mock(device=torch.device("meta"))
+        metadata = parallel_state.TensorMetadata(
+            "cuda", torch.bfloat16, torch.Size([3, 8])
+        )
+        group.recv_object = Mock(return_value=[("hidden", metadata)])
+
+        device = group._plait_pipeline.device
+        target = torch.empty((8, 8), dtype=metadata.dtype, device=device)
+        incompatible = (
+            target[:2],
+            target.to(torch.float16),
+            torch.empty((8, 3), dtype=metadata.dtype, device=device).T,
+            torch.empty(metadata.size, dtype=metadata.dtype, device="cpu"),
+        )
+        for binding in (target, *incompatible):
+            with (
+                self.subTest(binding=binding),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+            ):
+                group.bind_plait_graph_inputs({"hidden": binding})
+                result, handles, postprocess = group.irecv_tensor_dict()
+                assert result is not None
+                actual = result["hidden"]
+                self.assertEqual(actual._base is target, binding is target)
+                self.assertEqual(actual.shape, metadata.size)
+                self.assertEqual(actual.dtype, metadata.dtype)
+                self.assertEqual(actual.device, device)
+                self.assertEqual(handles, [])
+                self.assertEqual(postprocess, [])
+                group._plait_pipeline.recv_into.assert_called_with(actual, 0)
+
     def test_stage_local_graph_eligibility(self):
         parallel = SimpleNamespace(
             pipeline_parallel_size=2,
