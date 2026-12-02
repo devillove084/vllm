@@ -233,6 +233,16 @@ class PlaitCommunicator(DeviceCommunicatorBase):
     def recv_into(self, tensor: torch.Tensor, src: int) -> None:
         self.pynccl_comm.recv(tensor, src)
 
+    @property
+    def peer_metadata_limit(self) -> int:
+        return getattr(self.pynccl_comm.comm, "peer_metadata_limit", 0)
+
+    def send_peer_metadata(self, payload: bytes, dst: int) -> None:
+        self.pynccl_comm.comm.send_peer_metadata(dst, payload)
+
+    def recv_peer_metadata(self, src: int) -> bytes:
+        return self.pynccl_comm.comm.recv_peer_metadata(src)
+
     def destroy(self) -> None:
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()

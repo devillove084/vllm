@@ -1002,6 +1002,26 @@ class GroupCoordinator:
 
         return _RetainedHandle(works, retained)
 
+    def _isend_pipeline_metadata(self, metadata: Any, dst: int) -> Handle:
+        pipeline = self._plait_pipeline
+        if pipeline is not None and (limit := pipeline.peer_metadata_limit):
+            payload = pickle.dumps(metadata)
+            if len(payload) <= limit:
+                pipeline.send_peer_metadata(payload, dst)
+                # The native writer owns the payload as soon as it is queued.
+                return _RetainedHandle([], ())
+            # An empty frame selects the existing Gloo path for large objects.
+            pipeline.send_peer_metadata(b"", dst)
+        return self.isend_object(metadata, dst)
+
+    def _recv_pipeline_metadata(self, src: int) -> Any:
+        pipeline = self._plait_pipeline
+        if pipeline is not None and pipeline.peer_metadata_limit:
+            payload = pipeline.recv_peer_metadata(src)
+            if payload:
+                return pickle.loads(payload)
+        return self.recv_object(src=src)
+
     def broadcast_tensor_dict(
         self,
         tensor_dict: dict[str, torch.Tensor | Any] | None = None,
@@ -1171,8 +1191,7 @@ class GroupCoordinator:
             tensor_handles = handles[1:]
             if not tensor_handles:
                 if self._plait_pipeline is not None:
-                    # Plait already staged the device tensors, but metadata still
-                    # owns asynchronous Gloo work and its source buffers.
+                    # Release any metadata work left after staging device tensors.
                     handles[0].wait()
                 pending.popleft()
                 continue
@@ -1232,7 +1251,7 @@ class GroupCoordinator:
         # Reap completed sends before posting new ones, bounding the
         # self-retention FIFO.
         self._reap_completed_isends()
-        handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
+        handles: list[Handle] = [self._isend_pipeline_metadata(metadata_list, dst)]
 
         sent_tensors: list[torch.Tensor] = []
         for key, tensor in zip(tensor_keys, tensor_list):
@@ -1346,7 +1365,7 @@ class GroupCoordinator:
         group = self.device_group
         metadata_group = self.cpu_group
 
-        recv_metadata_list = self.recv_object(src=src)
+        recv_metadata_list = self._recv_pipeline_metadata(src)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []

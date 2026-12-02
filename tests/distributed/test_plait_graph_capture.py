@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pickle
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -13,6 +14,34 @@ from vllm.distributed import parallel_state
 
 
 class TestPlaitGraphCapture(unittest.TestCase):
+    def test_pipeline_metadata_uses_native_frame_and_preserves_large_objects(self):
+        group = object.__new__(parallel_state.GroupCoordinator)
+        pipeline = Mock(peer_metadata_limit=64 * 1024)
+        group._plait_pipeline = pipeline
+        group.isend_object = Mock()
+        group.recv_object = Mock()
+        metadata = [("request", "ready")]
+        encoded = pickle.dumps(metadata)
+        pipeline.recv_peer_metadata.return_value = encoded
+
+        handle = group._isend_pipeline_metadata(metadata, 1)
+        handle.wait()
+        pipeline.send_peer_metadata.assert_called_once_with(encoded, 1)
+        group.isend_object.assert_not_called()
+        self.assertEqual(group._recv_pipeline_metadata(0), metadata)
+        pipeline.recv_peer_metadata.assert_called_once_with(0)
+        group.recv_object.assert_not_called()
+
+        pipeline.peer_metadata_limit = 1
+        pipeline.recv_peer_metadata.return_value = b""
+        self.assertIs(
+            group._isend_pipeline_metadata(metadata, 1), group.isend_object.return_value
+        )
+        pipeline.send_peer_metadata.assert_called_with(b"", 1)
+        group.isend_object.assert_called_once_with(metadata, 1)
+        self.assertIs(group._recv_pipeline_metadata(0), group.recv_object.return_value)
+        group.recv_object.assert_called_once_with(src=0)
+
     def test_pipeline_receive_uses_compatible_input_binding(self):
         group = object.__new__(parallel_state.GroupCoordinator)
         group.world_size = 2
@@ -20,7 +49,7 @@ class TestPlaitGraphCapture(unittest.TestCase):
         group.use_cpu_custom_send_recv = False
         group.device_group = None
         group.cpu_group = None
-        group._plait_pipeline = Mock(device=torch.device("meta"))
+        group._plait_pipeline = Mock(device=torch.device("meta"), peer_metadata_limit=0)
         metadata = parallel_state.TensorMetadata(
             "cuda", torch.bfloat16, torch.Size([3, 8])
         )
