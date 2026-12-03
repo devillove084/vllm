@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,33 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+
+
+@pytest.mark.parametrize("allocator_state", ["unavailable", "unused", "active"])
+def test_shutdown_releases_only_loaded_cumem_pools(monkeypatch, allocator_state):
+    released = []
+    module = None
+    if allocator_state != "unavailable":
+        instance = (
+            SimpleNamespace(release_pools=lambda: released.append(True))
+            if allocator_state == "active"
+            else None
+        )
+        module = SimpleNamespace(CuMemAllocator=SimpleNamespace(instance=instance))
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", module)
+    monkeypatch.setattr(
+        gpu_worker, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+    )
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", None)
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", None)
+    worker = SimpleNamespace(
+        profiler=None,
+        elastic_ep_executor=SimpleNamespace(shutdown=lambda: None),
+    )
+
+    gpu_worker.Worker.shutdown(worker)
+
+    assert released == ([True] if allocator_state == "active" else [])
 
 
 def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):

@@ -4,6 +4,7 @@
 
 import gc
 import os
+import sys
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1568,10 +1569,11 @@ class Worker(WorkerBase):
         # and callbacks are still alive, so MemPool teardown is not deferred to
         # interpreter finalization (pytorch/pytorch#145168).
         if current_platform.is_cuda_alike():
-            from vllm.device_allocator.cumem import CuMemAllocator
-
-            if CuMemAllocator.instance is not None:
-                CuMemAllocator.instance.release_pools()
+            # The optional extension is loaded when a pool is first used.
+            cumem = sys.modules.get("vllm.device_allocator.cumem")
+            allocator = getattr(cumem, "CuMemAllocator", None)
+            if allocator is not None and allocator.instance is not None:
+                allocator.instance.release_pools()
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
